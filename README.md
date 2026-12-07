@@ -153,21 +153,13 @@ The wand goes to sleep after a while in the dark. Tap the screen to wake it.
 
 ## In-Field Use Case & Hardware
 
-### 1. The QC Monitor Station (In Use)
-*The fully assembled CCT Tester stationed on the test bench.*
-![CCT Tester in use](CCT_Tester_Photos/CCT_Tester_in_use.jpg)
+### 1. The CCT Tester in use
+*The 3D-printed wand on the test bench with a fitting at the far end of the tube, and the CrowPanel display showing the reading.*
+![CCT Tester in use](docs/CCT%20tester%20in%20use.jpg)
 
-### 2. Custom 3D Printed Housing
-*The custom 3D-printed housing and aperture designed for the CCT Tester.*
-![3D Printed Housing](CCT_Tester_Photos/3D_Printed_housing_and_appature_for_CCT_Tester.jpg)
-
-### 3. Warm-Up Sequence
-*The system initialization and warm-up message (version 1).*
-![Warm Up Message](CCT_Tester_Photos/CCT_Tester_Warm_up_message.jpg)
-
-### 4. Live UI Dashboard
-*The LVGL interface updating dynamically during live testing (version 1).*
-![UI In Use](CCT_Tester_Photos/CCT_Tester_UI_in_use.jpg)
+### 2. Custom 3D-printed housing
+*The wand housing: the electronics box at the back (USB-C port on the side), the light-tight tube that sets the measuring distance, and the stand.*
+![3D Printed Housing](docs/3D%20Printed%20housing.jpg)
 
 ---
 
