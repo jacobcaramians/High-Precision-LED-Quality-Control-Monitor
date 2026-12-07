@@ -22,6 +22,8 @@
  *      is changing is thrown away and re-taken straight away.
  *    - Still saturated at the lowest gain: the saturated channels are sent as
  *      65535, so the display shows SATURATED instead of a wrong CCT.
+ *    - Each sensor's channels are corrected (SENSOR_GAIN) before averaging, so
+ *      the three sensors agree to ~60 K instead of up to ~400 K.
  *    - Channel 10 carries a status word (gain + which sensors answered); the
  *      display shows it in the info line and warns if a sensor drops out.
  *    - Serial Monitor (115200): one line a second with gain, sensors, peak and
@@ -91,6 +93,23 @@ static const uint8_t SENSOR_MUX_CH[NUM_SENSORS] = {0, 1, 2};   // mux channel of
 #define GAIN_UP_BELOW        0.10f  // brightest channel under 10 % of full scale: more gain
 #define GAIN_DOWN_ABOVE      0.85f  // over 85 %: less gain
 #define READ_TIMEOUT_MS      400    // a sensor taking longer than this = not answering
+
+// Per-sensor channel correction. Each AS7341's filters differ slightly, so the
+// three sensors disagreed by up to ~400 K on cool white. Every channel is
+// divided by these before the sensors are averaged (and before the sensor
+// spread / MISMATCH check), which brings the spread down to ~60 K.
+// Worked out from the 7 calibration captures (CALRAW lines); the overall
+// average is unchanged, so the display's CCT_CAL_TABLE still applies.
+// The numbers belong to the PHYSICAL sensor on each mux channel: if a sensor
+// is replaced or moved to another channel, set USE_SENSOR_GAINS to 0 until
+// they're recalculated from new CALRAW captures.
+// Order: F1 F2 F3 F4 Clear NIR F5 F6 F7 F8 Clear NIR (the AS7341 read order)
+#define USE_SENSOR_GAINS     1
+static const float SENSOR_GAIN[3][12] = {
+  {0.9811f, 0.9486f, 0.9801f, 1.0046f, 0.9785f, 0.9610f, 1.0181f, 1.0053f, 1.0528f, 1.0095f, 0.9785f, 0.9610f},  // sensor 1 (mux ch 0)
+  {0.9914f, 1.0260f, 1.0079f, 0.9988f, 1.0034f, 0.9701f, 0.9928f, 0.9970f, 0.9959f, 0.9902f, 1.0034f, 0.9701f},  // sensor 2 (mux ch 1)
+  {1.0271f, 1.0255f, 1.0120f, 0.9965f, 1.0178f, 1.0671f, 0.9894f, 0.9977f, 0.9520f, 0.9998f, 1.0178f, 1.0671f},  // sensor 3 (mux ch 2)
+};
 #define SENSOR_RETRY_MS      5000   // re-try a missing sensor this often
 
 // ─── Deep sleep when idle (any POWER_MODE) ──────────────────────────────────
@@ -356,6 +375,15 @@ static uint8_t  last_gain     = GAIN_START;   // gain of the last reading sent
 static uint32_t last_peak     = 0;            // brightest channel of the last reading
 static uint32_t last_retry_ms = 0;
 static uint16_t last_raw[NUM_SENSORS][12];   // each sensor's last reading (for the spread print)
+
+// Sensor i's reading of channel k (0-11, read order) with its correction
+// applied. A clipped channel is left at full scale so it still shows as clipped.
+static double corrected(int i, int k, double v) {
+#if USE_SENSOR_GAINS
+  if (i < 3 && v < FULL_SCALE - 1) return v / SENSOR_GAIN[i][k];
+#endif
+  return v;
+}
 static uint8_t  last_got      = 0;           // which sensors are in last_raw
 
 static const char *GAIN_NAME[] = {"0.5x", "1x", "2x", "4x", "8x", "16x",
@@ -552,19 +580,19 @@ static void read_sensors(uint16_t out[NUM_CH]) {
   }
 
   if (got) {
-    // Average the sensors (all at the same gain)
-    uint32_t sum[10] = {0};
+    // Average the sensors (all at the same gain), each with its correction
+    static const uint8_t SRC[8] = {0, 1, 2, 3, 6, 7, 8, 9};   // F1-F8 in read order
+    double sum[10] = {0};
     int n = 0;
     for (int i = 0; i < NUM_SENSORS; i++) {
       if (!(got & (1 << i))) continue;
       const uint16_t *r = raw[i];
-      sum[F1] += r[0];  sum[F2] += r[1];  sum[F3] += r[2];  sum[F4] += r[3];
-      sum[F5] += r[6];  sum[F6] += r[7];  sum[F7] += r[8];  sum[F8] += r[9];
-      sum[CLEAR] += ((uint32_t)r[4] + r[10]) / 2;
-      sum[NIR]   += ((uint32_t)r[5] + r[11]) / 2;
+      for (int c = 0; c < 8; c++) sum[F1 + c] += corrected(i, SRC[c], r[SRC[c]]);
+      sum[CLEAR] += (corrected(i, 4, r[4]) + corrected(i, 10, r[10])) / 2;
+      sum[NIR]   += (corrected(i, 5, r[5]) + corrected(i, 11, r[11])) / 2;
       n++;
     }
-    for (int c = 0; c < 10; c++) out[c] = (uint16_t)((sum[c] + n / 2) / n);
+    for (int c = 0; c < 10; c++) out[c] = (uint16_t)fmin(65534.0, sum[c] / n + 0.5);
 
     // Clipped: send 65535 so the display shows SATURATED, not a wrong CCT
     if (sat || peak >= FULL_SCALE - 1) {
@@ -661,6 +689,15 @@ static bool xyz_to_cct(const double xyz[3], double *cct, double *duv) {
 }
 
 
+// CCT / Duv from one set of raw counts in read order (F1-F4 Clear NIR F5-F8 Clear NIR)
+static bool raw_to_cct(const double r[12], double *T, double *D) {
+  float f[8] = {(float)r[0], (float)r[1], (float)r[2], (float)r[3],
+                (float)r[6], (float)r[7], (float)r[8], (float)r[9]};
+  double xyz[3];
+  counts_to_xyz(f, xyz);
+  return xyz_to_cct(xyz, T, D);
+}
+
 // Results of the last comparison (filled by compute_spread)
 static double  sp_T[NUM_SENSORS], sp_D[NUM_SENSORS], sp_Y[NUM_SENSORS];
 static bool    sp_ok[NUM_SENSORS];
@@ -681,13 +718,10 @@ static uint8_t compute_spread() {
   for (int i = 0; i < NUM_SENSORS; i++) {
     sp_ok[i] = false;
     if (!(last_got & (1 << i))) continue;
-    const uint16_t *r = last_raw[i];
-    float f[8] = {(float)r[0], (float)r[1], (float)r[2], (float)r[3],
-                  (float)r[6], (float)r[7], (float)r[8], (float)r[9]};
-    double xyz[3];
-    counts_to_xyz(f, xyz);
-    if (!xyz_to_cct(xyz, &sp_T[i], &sp_D[i])) continue;
-    sp_Y[i] = ((double)r[4] + r[10]) / 2;                  // Clear = brightness
+    double r[12];
+    for (int c = 0; c < 12; c++) r[c] = corrected(i, c, last_raw[i][c]);
+    if (!raw_to_cct(r, &sp_T[i], &sp_D[i])) continue;
+    sp_Y[i] = (r[4] + r[10]) / 2;                          // Clear = brightness
     sp_ok[i] = true;
     ysum += sp_Y[i];
     sp_n++;
@@ -745,13 +779,6 @@ static void print_sensor_spread() {
 
 static int cal_count = 0;
 
-static bool raw_to_cct(const double r[12], double *T, double *D) {
-  float f[8] = {(float)r[0], (float)r[1], (float)r[2], (float)r[3],
-                (float)r[6], (float)r[7], (float)r[8], (float)r[9]};
-  double xyz[3];
-  counts_to_xyz(f, xyz);
-  return xyz_to_cct(xyz, T, D);
-}
 
 static void cal_capture(float ef_cct, float ef_duv) {
   Serial.println(">> Calibration capture: hold the wand still...");
@@ -774,7 +801,7 @@ static void cal_capture(float ef_cct, float ef_duv) {
     double comb[12] = {0};
     for (int i = 0; i < NUM_SENSORS; i++) {
       if (!(got & (1 << i))) continue;
-      for (int c = 0; c < 12; c++) { sum[i][c] += raw[i][c]; comb[c] += raw[i][c]; }
+      for (int c = 0; c < 12; c++) { sum[i][c] += raw[i][c]; comb[c] += corrected(i, c, raw[i][c]); }
     }
     double T, D;
     if (!raw_to_cct(comb, &T, &D)) { Serial.println("!! No valid CCT (too dark / not white)"); return; }
@@ -789,7 +816,7 @@ static void cal_capture(float ef_cct, float ef_duv) {
   int ns = 0;
   for (int i = 0; i < NUM_SENSORS; i++) {
     if (!(fitted & (1 << i))) continue;
-    for (int c = 0; c < 12; c++) comb[c] += sum[i][c] / n;
+    for (int c = 0; c < 12; c++) comb[c] += corrected(i, c, sum[i][c] / n);
     ns++;
   }
   for (int c = 0; c < 12; c++) comb[c] /= ns;
@@ -808,7 +835,7 @@ static void cal_capture(float ef_cct, float ef_duv) {
   for (int i = 0; i < NUM_SENSORS; i++) {
     if (!(fitted & (1 << i))) { Serial.printf("  Sensor %d:   ---\n", i + 1); continue; }
     double avg[12];
-    for (int c = 0; c < 12; c++) avg[c] = sum[i][c] / n;
+    for (int c = 0; c < 12; c++) avg[c] = corrected(i, c, sum[i][c] / n);
     raw_to_cct(avg, &Ts[i], &Ds[i]);
     Serial.printf("  Sensor %d:   %5.0f K  %+.4f   (%+.0f K from combined)\n", i + 1, Ts[i], Ds[i], Ts[i] - Tc);
   }
@@ -819,7 +846,8 @@ static void cal_capture(float ef_cct, float ef_duv) {
   Serial.printf(",%s,%s\n", GAIN_NAME[last_gain], steady ? "steady" : "NOT_STEADY");
 
   // Averaged raw counts per sensor (F1 F2 F3 F4 Clear NIR F5 F6 F7 F8 Clear NIR),
-  // kept in case the colour matrix is refitted later
+  // WITHOUT the sensor correction, so SENSOR_GAIN and the colour matrix can be
+  // recalculated from them later
   for (int i = 0; i < NUM_SENSORS; i++) {
     if (!(fitted & (1 << i))) continue;
     Serial.printf("CALRAW,%d,%d", cal_count, i + 1);
