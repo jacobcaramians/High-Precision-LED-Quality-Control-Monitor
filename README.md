@@ -25,7 +25,7 @@ A wireless hand-held **wand** carries three AS7341 11-channel spectral sensors. 
  └──────────────────────────────┘              └──────────────────────────────────────┘
 ```
 
-- **3 sensors, averaged.** The wand also checks that the three agree. If one reads more than 100 K or 0.003 Duv away from the others, the display shows **SENSOR MISMATCH**. If one stops answering, it shows **SENSOR FAILED**.
+- **3 sensors, corrected and averaged.** Each sensor's channels are first divided by its own correction (`SENSOR_GAIN` in the wand sketch), so the three agree to about 60 K instead of up to 400 K. The wand also checks that the three agree. If one reads more than 100 K or 0.003 Duv away from the others, the display shows **SENSOR MISMATCH**. If one stops answering, it shows **SENSOR FAILED**.
 - **Auto-gain** (0.5x – 512x) keeps the brightest channel between 10 % and 85 % of full scale. Saturated or too-dark readings show a message instead of a wrong number.
 - **Steady MEASURE.** A measurement is only accepted when the reading stays steady: CCT within 60 K or 2 %, Duv within 0.003, brightness within 15 %. It gives up after 12 s.
 - **Results can't be mistaken for the next test.** A result clears itself when the light changes, and the button changes to **MEASURE NEXT**.
@@ -124,6 +124,7 @@ static const float CCT_CAL_TABLE[][4] = {
 - **7 points, 2281 – 5413 K.** The raw readings are in `calibration/calibration_points.csv`.
 - **Accuracy:** leave-one-out testing gives about **±70 K max (44 K rms)** for CCT.
 - **Duv is not corrected.** The Duv columns are 0, because a Duv correction made it worse with this data. Expect AS7341 Duv to be good to about ±0.005, so use a Duv tolerance of about ±0.010, or judge on CCT only.
+- **Sensor correction:** `SENSOR_GAIN` in the wand sketch was calculated from the `CALRAW` lines of the same 7 captures. It belongs to the physical sensor on each mux channel. If a sensor is replaced or moved, set `USE_SENSOR_GAINS` to 0 until it's recalculated. `CALRAW` lines are always printed uncorrected for this reason.
 - **To recalibrate:**
   1. Hold the wand steady on each light and send `c <Everfine CCT> <Everfine Duv>` on the wand's Serial Monitor.
   2. Add the points to the table **in ascending raw-CCT order**, update `CCT_CAL_POINTS`, and re-flash the display.
@@ -165,7 +166,6 @@ The wand goes to sleep after a while in the dark. Tap the screen to wake it.
 
 ## Possible next steps
 
-- Per-sensor channel gain correction (testing shows it cuts the sensor-to-sensor spread from about 400 K to about 70 K at cool CCTs)
 - A 6000–6500 K calibration point
 - Battery level on the display (voltage divider on A0)
 - SD-card results log with job numbers
