@@ -1,79 +1,155 @@
 # High-Precision LED Quality Control Monitor
 
 ![ESP32-S3](https://img.shields.io/badge/ESP32--S3-Espressif-red)
-![LVGL](https://img.shields.io/badge/LVGL-v8.x-blue)
+![ESP32-C3](https://img.shields.io/badge/XIAO-ESP32C3-darkgreen)
+![LVGL](https://img.shields.io/badge/LVGL-v8.4-blue)
 ![C++](https://img.shields.io/badge/Language-C++-green)
 ![License](https://img.shields.io/badge/License-MIT-lightgray)
 
-An industrial metrology tool designed for high-accuracy LED color temperature (CCT) and Illuminance (Lux) verification on the factory assembly line.
-Built on an ESP32-S3 CrowPanel HMI Display, this instrument aggregates data from a custom wand containing three I2C multiplexed DFRobot color temperature sensors. To overcome the inherent non-linear response curves of silicon optical sensors, the firmware utilizes individual, multi-point Piecewise Linear Interpolation Lookup Tables (LUTs), strictly calibrated against an Everfine Integrating Sphere and Sekonic C-7000 spectrometer.
+A production-line tool for checking the colour temperature (CCT) and tint (Duv) of LED fittings, with a PASS / FAIL check against a target.
 
+A wireless hand-held **wand** carries three AS7341 11-channel spectral sensors. It sends their readings over ESP-NOW to a 7" **CrowPanel ESP32-S3** touchscreen. The screen converts the spectrum to CIE XYZ, finds the CCT and Duv on the Planckian locus, applies a calibration made against an **Everfine** reference, and shows PASS or FAIL.
 
-**Hardware Stack**
--
+![PASS and FAIL screens, channels hidden, settings](docs/ui_overview.png)
 
-MCU/Display: Elecrow CrowPanel ESP32-S3 Display (800x480 resolution)
+---
 
-Sensors: 3x DFRobot Color Temperature & Lux Sensors (I2C)
+## How it works
 
-Multiplexer: 8-Channel I2C Multiplexer (Address 0x70)
+```
+ WAND (XIAO ESP32C3, battery)                    DISPLAY (CrowPanel 7" ESP32-S3)
+ ┌──────────────────────────────┐   ESP-NOW     ┌──────────────────────────────────────┐
+ │ 3x AS7341 ─ TCA9548A mux ─ I2C│ ──────────▶  │ F1–F8 ─(3x8 matrix)─▶ XYZ ─▶ (u,v)     │
+ │ auto-gain, 50 ms integration  │  2 packets/s │ ─▶ CCT + Duv (Krystek locus search)   │
+ │ averages sensors, flags spread│              │ ─▶ calibration table ─▶ PASS / FAIL   │
+ └──────────────────────────────┘              └──────────────────────────────────────┘
+```
 
-Housing: Custom 3D-printed wand with a locked 20cm focal standoff and ambient light shrouding.
+- **3 sensors, averaged.** The wand also checks that the three agree. If one reads more than 100 K or 0.003 Duv away from the others, the display shows **SENSOR MISMATCH**. If one stops answering, it shows **SENSOR FAILED**.
+- **Auto-gain** (0.5x – 512x) keeps the brightest channel between 10 % and 85 % of full scale. Saturated or too-dark readings show a message instead of a wrong number.
+- **Steady MEASURE.** A measurement is only accepted when the reading stays steady: CCT within 60 K or 2 %, Duv within 0.003, brightness within 15 %. It gives up after 12 s.
+- **Results can't be mistaken for the next test.** A result clears itself when the light changes, and the button changes to **MEASURE NEXT**.
+- **Calibration is hardcoded** (`CCT_CAL_TABLE` in the display sketch), so operators can't change it from the screen.
 
-**Software Dependencies**
--
+---
 
-To compile this project in the Arduino IDE or PlatformIO, you will need the following libraries:
+## Hardware
 
-esp_display_panel.hpp (Elecrow's display driver)
+| Part | Notes |
+|---|---|
+| Elecrow CrowPanel 7.0" ESP32-S3 (800x480) | Display / receiver |
+| Seeed XIAO ESP32C3 | Wand transmitter, with the external antenna fitted |
+| 3x Adafruit AS7341 (4698) | All at 0x39, so they go through the mux |
+| Adafruit TCA9548A mux (2717) | Address 0x70, sensors on channels 0, 1, 2 |
+| 3.7 V LiPo, 1100 mAh, JST-PH (e.g. Core Electronics CE04377, 51x34x6 mm) | Charged by the XIAO from USB-C (red LED on = charging) |
+| Custom I2C expander PCB + 3D-printed wand housing | See below |
 
-lvgl.h (Light and Versatile Graphics Library - v8.x)
+**Wand wiring (XIAO ESP32C3)**
 
-DFRobot_ColorTemperature.h (Sensor driver)
+| XIAO | Goes to |
+|---|---|
+| D4 (GPIO6) | SDA → TCA9548A |
+| D5 (GPIO7) | SCL → TCA9548A |
+| 3V3, GND | Mux and sensors |
+| BAT+ / BAT− pads | LiPo. Check polarity: the XIAO has no reverse-polarity protection |
 
-Standard Wire.h for I2C communication
+> Tip: if the mux doesn't answer, check that its header pins are actually soldered. On the 2717 breakout the plastic spacer can sit on top of the board and hide unsoldered pins.
 
-## IDE & Compiler Configuration
-
-If building via the Arduino IDE, the ESP32-S3 requires specific board settings to allocate enough memory for the LVGL frame buffers. Ensure the following are set in the `Tools` menu prior to compilation:
-
-*   **Board:** ESP32S3 Dev Module
-*   **Flash Size:** 8MB (or match your specific CrowPanel variant)
-*   **Partition Scheme:** 8M with spiffs (3MB APP/1.5MB SPIFFS)
-*   **PSRAM:** OPI PSRAM 
-*   **USB CDC On Boot:** Enabled (For Serial debugging)
-
-**Wiring & Setup**
--
-
-Connect the I2C Multiplexer to the ESP32-S3 SDA (Pin 19) and SCL (Pin 20).
-
-Connect the three DFRobot sensors to channels 0, 1, and 2 of the multiplexer.
-
-Supply clean 3.3V/5V power to the sensor array.
-
-Here is the PCB design for the extender module:
+PCB design for the expander module:
 
 ![PCB Design](CCT_Tester_I2C%20Expander/12C_expander_Board_for_CCT_Tester.png)
 
-Here is the wiring diagram:
+Wiring diagram:
 
 ![Wiring Diagram](CCT_Tester_I2C%20Expander/12Cexpander_wiring_diagram_for_CCT_Tester.png)
 
-**Calibration Update Guide**
--
+---
 
-If swapping sensors or re-calibrating against a new integrating sphere, update the cal_table_s1, cal_table_s2, and cal_table_s3 arrays in the main loop.
+## Firmware
 
-Format: {Raw_Wand_Reading, True_Sphere_Reading}
+| Folder | Board | What it is |
+|---|---|---|
+| `firmware/Spectral_Display/` | CrowPanel ESP32-S3 | Receiver, CCT/Duv maths, calibration, LVGL UI. Keep `cct_big_96.c` (the large-digit font) in the same folder as the `.ino`. |
+| `firmware/Spectral_Wand_XIAO/` | XIAO ESP32C3 | Reads the sensors, auto-gain, sensor checks, ESP-NOW transmit, deep sleep |
+| `tools/I2C_Pin_Finder/` | XIAO ESP32C3 | Tries every pin pair as SDA/SCL and lists the devices found |
+| `tools/I2C_Pin_Wiggle/` | XIAO ESP32C3 | Toggles D4/D5 slowly so you can trace them with a multimeter |
+| `tools/CrowPanel_Check/` | CrowPanel | Backlight on and I2C scan, no libraries needed |
+| `CCT_Tester_code.cpp` | — | Version 1 (DFRobot sensors, wired). Kept for reference only |
 
-Requirement: Data must be listed in strictly ascending order for the piecewise logic to route properly.
+### Arduino IDE settings
 
-## Operation Guide
+**Display (CrowPanel):**
+- Board: **ESP32S3 Dev Module**
+- PSRAM: **OPI PSRAM**
+- Flash Mode: **QIO 80 MHz**
+- Flash Size: **4 MB**
+- Partition Scheme: **Huge APP**
+- USB CDC On Boot: **Disabled**. This is required, because the touch controller uses GPIO19/20, the USB pins.
+- Libraries: **ESP32_Display_Panel** (CrowPanel 7.0 config), **lvgl 8.4.x**
 
-1.  **Boot & Initialization:** Upon power-up, the system will initialize the I2C bus and LVGL graphics. Wait for the "Warm-Up Sequence" message to clear.
-2.  **Sensor Placement:** Insert the custom 3D-printed wand directly over the LED array, ensuring the shroud rests flush against the surface to block ambient light.
-3.  **Data Readout:** The UI will dynamically poll the multiplexer and display real-time CCT and Lux metrics. Data updates at approximately 10Hz.
+**Wand (XIAO):**
+- Board: **XIAO_ESP32C3**, esp32 core 3.x
+- USB CDC On Boot: **Enabled**
+- Library: **Adafruit AS7341** (also installs Adafruit BusIO)
+
+> Switching boards in the IDE can reset these settings (especially PSRAM), so check them before each upload.
+
+Both sketches use **ESP-NOW on Wi-Fi channel 1** (`WIFI_CHANNEL`, must match on both).
+
+### Wand Serial Monitor (115200)
+
+- Prints one status line a second: gain, sensors found, peak, and the spread between sensors.
+- Commands:
+
+| Command | Does |
+|---|---|
+| `r` | Re-scan the sensors |
+| `c [cct] [duv]` | Calibration capture: 16 readings. Prints the combined and per-sensor CCT/Duv, whether the reading was steady, and `CAL` / `CALRAW` lines for the calibration sheet |
+
+---
+
+## Calibration
+
+The XYZ matrix comes from the AS7341 filter curves. A piecewise-linear table then corrects the CCT against an Everfine reference:
+
+```cpp
+// firmware/Spectral_Display/Spectral_Display.ino
+static const float CCT_CAL_TABLE[][4] = {
+  // raw CCT, Everfine CCT, raw Duv, Everfine Duv
+  {2592.0f, 2281.0f, 0.0f, 0.0f},
+  ...
+};
+```
+
+- **7 points, 2281 – 5413 K.** The raw readings are in `calibration/calibration_points.csv`.
+- **Accuracy:** leave-one-out testing gives about **±70 K max (44 K rms)** for CCT.
+- **Duv is not corrected.** The Duv columns are 0, because a Duv correction made it worse with this data. Expect AS7341 Duv to be good to about ±0.005, so use a Duv tolerance of about ±0.010, or judge on CCT only.
+- **To recalibrate:**
+  1. Hold the wand steady on each light and send `c <Everfine CCT> <Everfine Duv>` on the wand's Serial Monitor.
+  2. Add the points to the table **in ascending raw-CCT order**, update `CCT_CAL_POINTS`, and re-flash the display.
+
+---
+
+## Operation
+
+1. Turn the wand on. The display shows **WAND 1** with signal strength once packets arrive.
+2. Pick the target CCT under **COUNTS**, or use **Use current reading** to take it from a reference fitting.
+3. Put the wand flush on the fitting and press **MEASURE**. Hold it still until the result appears.
+4. Read **PASS / FAIL**, then press **MEASURE NEXT** for the next fitting.
+5. The gear icon opens the settings: CCT / Duv tolerance, counters, brightness, and dimming while the wand sleeps.
+6. **SHOW / HIDE CHANNELS** switches between the spectrum view and a large-digit view.
+
+The wand goes to sleep after a while in the dark. Tap the screen to wake it.
+
+| Fail result | One sensor missing |
+|---|---|
+| ![Fail](docs/ui_fail_result.png) | ![Sensor out](docs/ui_sensor_out.png) |
+
+| Channels hidden | Settings |
+|---|---|
+| ![Big view](docs/ui_channels_hidden.png) | ![Settings](docs/ui_settings.png) |
+
+---
 
 ## In-Field Use Case & Hardware
 
@@ -86,11 +162,18 @@ Requirement: Data must be listed in strictly ascending order for the piecewise l
 ![3D Printed Housing](CCT_Tester_Photos/3D_Printed_housing_and_appature_for_CCT_Tester.jpg)
 
 ### 3. Warm-Up Sequence
-*The system initialization and warm-up message.*
+*The system initialization and warm-up message (version 1).*
 ![Warm Up Message](CCT_Tester_Photos/CCT_Tester_Warm_up_message.jpg)
 
 ### 4. Live UI Dashboard
-*The LVGL interface updating dynamically during live testing.*
+*The LVGL interface updating dynamically during live testing (version 1).*
 ![UI In Use](CCT_Tester_Photos/CCT_Tester_UI_in_use.jpg)
 
+---
 
+## Possible next steps
+
+- Per-sensor channel gain correction (testing shows it cuts the sensor-to-sensor spread from about 400 K to about 70 K at cool CCTs)
+- A 6000–6500 K calibration point
+- Battery level on the display (voltage divider on A0)
+- SD-card results log with job numbers
