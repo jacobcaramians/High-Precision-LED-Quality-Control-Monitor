@@ -365,8 +365,10 @@ static lv_obj_t *btn_chan = nullptr, *lbl_chan = nullptr;     // show / hide cha
 static lv_obj_t *lbl_toast = nullptr;                         // short messages
 static uint32_t  toast_until = 0;
 static lv_obj_t *set_panel = nullptr;                         // Settings screen
+static lv_obj_t *warm_layer = nullptr;                        // warm-up reminder at power-up
 static void open_settings();
 static void restack();
+static void show_warmup_reminder();
 
 
 // ─── Only redraw what changed ───────────────────────────────────────────────
@@ -1496,6 +1498,7 @@ static void build_ui() {
   update_counts_label();
   apply_channels_layout();                   // also draws the CCT / result cards
   build_wake_layer();                        // last, so it sits on top
+  show_warmup_reminder();                    // power-up reminder, until OK is pressed
 }
 
 // Popup text and button for each step of waking the wand
@@ -1576,6 +1579,61 @@ static void build_wake_layer() {
   lv_obj_add_flag(wake_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
+// Power-up reminder: LED colour drifts while a fitting heats up, so fittings
+// must be switched on for a few minutes before they're tested. Dimmed layer
+// with a card, like the sleep popup; deleted when OK is pressed (no memory used
+// after that).
+#define WARMUP_MINUTES  5
+
+static void warmup_ok_cb(lv_event_t *e) {
+  if (warm_layer) { lv_obj_del(warm_layer); warm_layer = nullptr; }
+}
+
+static void show_warmup_reminder() {
+  warm_layer = lv_obj_create(lv_scr_act());
+  lv_obj_remove_style_all(warm_layer);
+  lv_obj_set_size(warm_layer, SCREEN_W, SCREEN_H);
+  lv_obj_set_pos(warm_layer, 0, 0);
+  lv_obj_set_style_bg_color(warm_layer, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(warm_layer, LV_OPA_70, 0);
+  lv_obj_add_flag(warm_layer, LV_OBJ_FLAG_CLICKABLE);       // swallow taps outside the card
+  lv_obj_clear_flag(warm_layer, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *card = lv_obj_create(warm_layer);
+  lv_obj_set_size(card, 560, 320);
+  lv_obj_center(card);
+  lv_obj_set_style_bg_color(card, lv_color_hex(0x0C1222), 0);
+  lv_obj_set_style_border_color(card, lv_color_hex(0xE08A00), 0);
+  lv_obj_set_style_border_width(card, 3, 0);
+  lv_obj_set_style_radius(card, 14, 0);
+  lv_obj_set_style_pad_all(card, 20, 0);
+  lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *title = make_label(card, &lv_font_montserrat_28, 0xE08A00);
+  label_set(title, LV_SYMBOL_WARNING "  WARM UP THE LIGHTS");
+  lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 0);
+
+  lv_obj_t *msg = make_label(card, &lv_font_montserrat_20, 0xE6E9EF);
+  lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_width(msg, 510);
+  lv_label_set_long_mode(msg, LV_LABEL_LONG_WRAP);
+  label_fmt(msg, "Switch each fitting on for at least %d minutes before testing.\n\n"
+                 "LED colour drifts while it heats up, so a cold fitting can read the wrong CCT.",
+            WARMUP_MINUTES);
+  lv_obj_align(msg, LV_ALIGN_TOP_MID, 0, 50);
+
+  lv_obj_t *btn = lv_btn_create(card);
+  lv_obj_set_size(btn, 300, 70);
+  lv_obj_align(btn, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_radius(btn, 10, 0);
+  lv_obj_set_style_bg_color(btn, lv_color_hex(0x1F7A4D), 0);
+  lv_obj_add_event_cb(btn, warmup_ok_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *lbl = make_label(btn, &lv_font_montserrat_20, 0xFFFFFF);
+  label_set(lbl, "OK, GOT IT");
+  lv_obj_center(lbl);
+  restack();
+}
+
 static void show_overlay(const char *msg, uint32_t colour) {
   bool hidden = lv_obj_has_flag(lbl_overlay, LV_OBJ_FLAG_HIDDEN);
   if (!hidden && strcmp(lv_label_get_text(lbl_overlay), msg) == 0) return;  // already showing
@@ -1613,6 +1671,7 @@ static void set_backlight(uint8_t pct) {
 
 static void restack() {
   if (set_panel) lv_obj_move_foreground(set_panel);
+  if (warm_layer) lv_obj_move_foreground(warm_layer);
   if (wake_layer && !lv_obj_has_flag(wake_layer, LV_OBJ_FLAG_HIDDEN))
     lv_obj_move_foreground(wake_layer);
 }
