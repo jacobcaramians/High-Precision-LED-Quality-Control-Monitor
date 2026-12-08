@@ -122,6 +122,7 @@ static const float CCT_CAL_TABLE[][4] = {
 ```
 
 - **7 points, 2281 – 5413 K.** The raw readings are in `calibration/calibration_points.csv`.
+- **Calibration sheet:** `CCT Tester calibration sheet.xlsx` holds the same points and builds the `CCT_CAL_POINTS` and `CCT_CAL_TABLE` lines for you (cells B2 and B3). The yellow cells are example values from this wand: **replace them with your own** captures.
 - **Accuracy:** leave-one-out testing gives about **±70 K max (44 K rms)** for CCT.
 - **Duv is not corrected.** The Duv columns are 0, because a Duv correction made it worse with this data. Expect AS7341 Duv to be good to about ±0.005, so use a Duv tolerance of about ±0.010, or judge on CCT only.
 - **Sensor correction:** `SENSOR_GAIN` in the wand sketch was calculated from the `CALRAW` lines of the same 7 captures. It belongs to the physical sensor on each mux channel. If a sensor is replaced or moved, set `USE_SENSOR_GAINS` to 0 until it's recalculated. `CALRAW` lines are always printed uncorrected for this reason.
