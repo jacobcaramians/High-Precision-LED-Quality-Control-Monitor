@@ -133,12 +133,13 @@ static const float CCT_CAL_TABLE[][4] = {
 
 ## Operation
 
-1. Turn the wand on. The display shows **WAND 1** with signal strength once packets arrive.
-2. Pick the target CCT under **COUNTS**, or use **Use current reading** to take it from a reference fitting.
-3. Put the wand flush on the fitting and press **MEASURE**. Hold it still until the result appears.
-4. Read **PASS / FAIL**, then press **MEASURE NEXT** for the next fitting.
-5. The gear icon opens the settings: CCT / Duv tolerance, counters, brightness, and dimming while the wand sleeps.
-6. **SHOW / HIDE CHANNELS** switches between the spectrum view and a large-digit view.
+1. Switch the fittings on and let them **warm up for at least 5 minutes**: LED colour drifts while a fitting heats up. The display shows this reminder at power-up; tap **OK, GOT IT** to start (the time is `WARMUP_MINUTES` in the display sketch).
+2. Turn the wand on. The display shows **WAND 1** with signal strength once packets arrive.
+3. Pick the target CCT under **COUNTS**, or use **Use current reading** to take it from a reference fitting.
+4. Put the wand flush on the fitting and press **MEASURE**. Hold it still until the result appears.
+5. Read **PASS / FAIL**, then press **MEASURE NEXT** for the next fitting.
+6. The gear icon opens the settings: CCT / Duv tolerance, counters, brightness, and dimming while the wand sleeps.
+7. **SHOW / HIDE CHANNELS** switches between the spectrum view and a large-digit view.
 
 The wand goes to sleep after a while in the dark. Tap the screen to wake it.
 
