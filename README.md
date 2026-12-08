@@ -71,9 +71,6 @@ Wiring diagram:
 |---|---|---|
 | `firmware/Spectral_Display/` | CrowPanel ESP32-S3 | Receiver, CCT/Duv maths, calibration, LVGL UI. Keep `cct_big_96.c` (the large-digit font) in the same folder as the `.ino`. |
 | `firmware/Spectral_Wand_XIAO/` | XIAO ESP32C3 | Reads the sensors, auto-gain, sensor checks, ESP-NOW transmit, deep sleep |
-| `tools/I2C_Pin_Finder/` | XIAO ESP32C3 | Tries every pin pair as SDA/SCL and lists the devices found |
-| `tools/I2C_Pin_Wiggle/` | XIAO ESP32C3 | Toggles D4/D5 slowly so you can trace them with a multimeter |
-| `tools/CrowPanel_Check/` | CrowPanel | Backlight on and I2C scan, no libraries needed |
 | `CCT_Tester_code.cpp` | — | Version 1 (DFRobot sensors, wired). Kept for reference only |
 
 ### Arduino IDE settings
