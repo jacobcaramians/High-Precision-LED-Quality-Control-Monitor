@@ -194,8 +194,12 @@ static const float XYZ_MATRIX[3][8] = {
 //   {CCT this tester reads (raw), Everfine CCT, Duv this tester reads (raw), Everfine Duv}
 // "Raw" = the uncalibrated values: the MEASURE line in the Serial Monitor prints
 // them (raw_cct, raw_duv). The calibration sheet generates these lines for you.
-// Identity (no correction) until you calibrate.
-// Calibrated 2026-12-04/07 against the Everfine, 7 lights 2281-5413 K.
+//
+// EACH WAND HAS ITS OWN TABLE: every set of AS7341s reads a little differently,
+// so the table is picked by the wand ID in each packet (WAND_ID in the wand
+// sketch). A wand with no table of its own uses wand 1's.
+//
+// WAND 1: calibrated 2026-12-04/07 against the Everfine, 7 lights 2281-5413 K.
 // Cross-checked (each light predicted without itself): CCT within +/-72 K
 // (rms 44 K). Duv correction is OFF (Duv columns equal): tested on the same
 // lights it made Duv worse (rms 0.0069 corrected vs 0.0043 uncorrected),
@@ -210,6 +214,26 @@ static const float CCT_CAL_TABLE[][4] = {
   {5263.0f, 4962.0f, 0.0f, 0.0f},
   {5647.0f, 5413.0f, 0.0f, 0.0f},
 };
+
+// WAND 2 (spare): NOT CALIBRATED YET. Set CCT_CAL_POINTS_W2 to the number of
+// rows once its table is filled in. While it's 0, wand 2 uses wand 1's table
+// (roughly right, but expect a few hundred K of error) and the screen says so.
+static const int   CCT_CAL_POINTS_W2 = 0;
+static const float CCT_CAL_TABLE_W2[][4] = {
+  {0.0f, 0.0f, 0.0f, 0.0f},
+};
+
+static uint8_t cur_wand = 1;                 // wand ID of the latest packet
+static bool    cur_wand_seen = false;        // a packet has set cur_wand
+
+// Calibration table for a wand, and whether it really is that wand's own
+static bool cal_table(uint8_t wand, const float (**t)[4], int *n) {
+  if (wand == 2 && CCT_CAL_POINTS_W2 > 0) { *t = CCT_CAL_TABLE_W2; *n = CCT_CAL_POINTS_W2; return true; }
+  *t = CCT_CAL_TABLE;
+  *n = CCT_CAL_POINTS;
+  return wand == 1 || wand == 0;
+}
+#define wand_calibrated(w)  ((w) <= 1 || ((w) == 2 && CCT_CAL_POINTS_W2 > 0))
 
 static void counts_to_xyz(const float f[8], double xyz[3]) {
   for (int r = 0; r < 3; r++) {
@@ -269,8 +293,9 @@ static bool xyz_to_cct(const double xyz[3], double *cct, double *duv) {
 // Duv: the Duv offset (Everfine - tester) is interpolated the same way and added.
 // Outside the table the nearest end row's offsets are used; one row = plain offsets.
 static void calibrate(float raw_k, float raw_duv, float *k, float *duv) {
-  const float (*t)[4] = CCT_CAL_TABLE;
-  const int n = CCT_CAL_POINTS;
+  const float (*t)[4];
+  int n;
+  cal_table(cur_wand, &t, &n);
   *k = raw_k;
   *duv = raw_duv;
   if (n <= 0) return;
@@ -1113,11 +1138,11 @@ static void finish_measure() {
   Verdict v = get_verdict();
   if (v.pass) cfg.n_pass++; else cfg.n_fail++;
   cfg_save();
-  // CSV: number, result, CCT, Duv, raw CCT, raw Duv (for calibration), target, reason
-  Serial.printf("MEASURE,%lu,%s,%.0f,%+.4f,raw_cct,%.0f,raw_duv,%+.4f,%u,%s\n",
+  // CSV: number, result, CCT, Duv, raw CCT, raw Duv (for calibration), target, reason, wand
+  Serial.printf("MEASURE,%lu,%s,%.0f,%+.4f,raw_cct,%.0f,raw_duv,%+.4f,%u,%s,wand,%u\n",
                 (unsigned long)(cfg.n_pass + cfg.n_fail), v.pass ? "PASS" : "FAIL",
                 cct_state == CCT_OK ? cct_k : 0.0f, cct_duv, cct_raw, duv_raw,
-                cfg.target_k, v.pass ? "" : v.why);
+                cfg.target_k, v.pass ? "" : v.why, cur_wand);
 
   meas_state = MEAS_DONE;
   hold       = true;                         // freeze until the light changes or MEASURE NEXT
@@ -1814,9 +1839,10 @@ static void build_display_tab(lv_obj_t *t) {
 
   char about[240];
   snprintf(about, sizeof(about),
-           "Display MAC   %s\nWi-Fi channel   %d\nCalibration   %d points (fixed in the code: CCT_CAL_TABLE)\n\n"
+           "Display MAC   %s\nWi-Fi channel   %d\nCalibration   wand 1: %d points, wand 2: %s (fixed in the code)\n\n"
            "Settings are saved when you tap DONE and kept after power-off.",
-           WiFi.macAddress().c_str(), WIFI_CHANNEL, CCT_CAL_POINTS);
+           WiFi.macAddress().c_str(), WIFI_CHANNEL, CCT_CAL_POINTS,
+           CCT_CAL_POINTS_W2 > 0 ? "calibrated" : "not yet");
   s_label(t, 0, 160, &lv_font_montserrat_14, DIM, about);
 }
 
@@ -1891,8 +1917,9 @@ void setup() {
   delay(300);
   Serial.println("\n=== AS7341 CCT TESTER (CrowPanel 7.0) ===");
   cfg_load();
-  Serial.printf("Mode: %s, target %u K +/-%u K, Duv +/-0.%03u, %d calibration point(s) in the code\n",
-                cfg.pf_mode ? "PASS/FAIL" : "live", cfg.target_k, cfg.tol_k, cfg.tol_duv_milli, CCT_CAL_POINTS);
+  Serial.printf("Mode: %s, target %u K +/-%u K, Duv +/-0.%03u, calibration points: wand 1 %d, wand 2 %d\n",
+                cfg.pf_mode ? "PASS/FAIL" : "live", cfg.target_k, cfg.tol_k, cfg.tol_duv_milli,
+                CCT_CAL_POINTS, CCT_CAL_POINTS_W2);
 
   board = new Board();
   board->init();
@@ -2031,6 +2058,24 @@ void loop() {
       Serial.printf("First packet from wand %u (MAC %02X:%02X:%02X:%02X:%02X:%02X)\n",
                     pkt.wand_id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
+    // Another wand (the spare): use its calibration, and don't average its
+    // readings with the last wand's
+    if (pkt.wand_id != cur_wand) {
+      bool first = (cur_wand_seen == false);
+      cur_wand = pkt.wand_id;
+      cur_wand_seen = true;
+      xyz_count = 0;
+      if (!first || !wand_calibrated(cur_wand)) {
+        static char wmsg[64];
+        if (wand_calibrated(cur_wand))
+          snprintf(wmsg, sizeof(wmsg), "Now using wand %u", cur_wand);
+        else
+          snprintf(wmsg, sizeof(wmsg), LV_SYMBOL_WARNING "  Wand %u is not calibrated yet", cur_wand);
+        show_toast(wmsg);
+        Serial.println(wmsg);
+      }
+    }
+    cur_wand_seen = true;
     // CCT uses every packet (averaging), unless the reading is held
     if (!hold) {
       pending = pkt;
@@ -2120,9 +2165,14 @@ void loop() {
                 sensor_list(status_mismatch(live_status)), pending.wand_id);
       label_color(lbl_link, 0xFF4D4D);
     } else {
-      label_fmt(lbl_link, "WAND %u   %d dBm   %d.%d/s",
-                pending.wand_id, rssi, (int)pkt_rate, (int)(pkt_rate * 10) % 10);
-      label_color(lbl_link, rssi > -75 ? 0x64FFDA : 0xC0A100);
+      if (!wand_calibrated(pending.wand_id)) {                 // spare not calibrated yet
+        label_fmt(lbl_link, "WAND %u  NOT CALIBRATED   %d dBm", pending.wand_id, rssi);
+        label_color(lbl_link, 0xE08A00);
+      } else {
+        label_fmt(lbl_link, "WAND %u   %d dBm   %d.%d/s",
+                  pending.wand_id, rssi, (int)pkt_rate, (int)(pkt_rate * 10) % 10);
+        label_color(lbl_link, rssi > -75 ? 0x64FFDA : 0xC0A100);
+      }
     }
   } else if (wand_asleep) {
     label_set(lbl_link, "WAND ASLEEP");

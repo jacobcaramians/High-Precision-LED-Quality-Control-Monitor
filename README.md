@@ -30,6 +30,7 @@ A wireless hand-held **wand** carries three AS7341 11-channel spectral sensors. 
 - **Steady MEASURE.** A measurement is only accepted when the reading stays steady: CCT within 60 K or 2 %, Duv within 0.003, brightness within 15 %. It gives up after 12 s.
 - **Results can't be mistaken for the next test.** A result clears itself when the light changes, and the button changes to **MEASURE NEXT**.
 - **Calibration is hardcoded** (`CCT_CAL_TABLE` in the display sketch), so operators can't change it from the screen.
+- **A spare wand can be used.** Each wand sends its ID, and the display picks that wand's own calibration table (see [Spare wand](#spare-wand)).
 
 ---
 
@@ -42,7 +43,7 @@ A wireless hand-held **wand** carries three AS7341 11-channel spectral sensors. 
 | 3x Adafruit AS7341 (4698) | All at 0x39, so they go through the mux |
 | Adafruit TCA9548A mux (2717) | Address 0x70, sensors on channels 0, 1, 2 |
 | 3.7 V LiPo, 1100 mAh, JST-PH (e.g. Core Electronics CE04377, 51x34x6 mm) | Charged by the XIAO from USB-C (red LED on = charging) |
-| Custom I2C expander PCB + 3D-printed wand housing | See below |
+| Custom I2C expander PCB + 3D-printed wand housing | See below. Housing CAD: `Testing chamber cct tester v2 new sensor.step` |
 
 **Wand wiring (XIAO ESP32C3)**
 
@@ -55,11 +56,11 @@ A wireless hand-held **wand** carries three AS7341 11-channel spectral sensors. 
 
 > Tip: if the mux doesn't answer, check that its header pins are actually soldered. On the 2717 breakout the plastic spacer can sit on top of the board and hide unsoldered pins.
 
-PCB design for the expander module:
+PCB for the wand (XIAO, TCA9548A, three sensor sockets J1/J3/J4, battery socket JP1):
 
 ![PCB Design](CCT_Tester_I2C%20Expander/12C_expander_Board_for_CCT_Tester.png)
 
-Wiring diagram:
+Schematic:
 
 ![Wiring Diagram](CCT_Tester_I2C%20Expander/12Cexpander_wiring_diagram_for_CCT_Tester.png)
 
@@ -70,7 +71,7 @@ Wiring diagram:
 | Folder | Board | What it is |
 |---|---|---|
 | `firmware/Spectral_Display/` | CrowPanel ESP32-S3 | Receiver, CCT/Duv maths, calibration, LVGL UI. Keep `cct_big_96.c` (the large-digit font) in the same folder as the `.ino`. |
-| `firmware/Spectral_Wand_XIAO/` | XIAO ESP32C3 | Reads the sensors, auto-gain, sensor checks, ESP-NOW transmit, deep sleep |
+| `firmware/Spectral_Wand_XIAO/` | XIAO ESP32C3 | Reads the sensors, auto-gain, sensor checks, ESP-NOW transmit, deep sleep. Set `WAND_ID` (1 or 2) before flashing. `USE_DUMMY_DATA 1` sends simulated readings for testing without sensors |
 
 ### Arduino IDE settings
 
@@ -117,7 +118,7 @@ static const float CCT_CAL_TABLE[][4] = {
 };
 ```
 
-- **7 points, 2281 – 5413 K.** The raw readings are in `calibration/calibration_points.csv`.
+- **Wand 1: 7 points, 2281 – 5413 K.** The raw readings are in `calibration/calibration_points.csv`.
 - **Calibration sheet:** `CCT Tester calibration sheet.xlsx` holds the same points and builds the `CCT_CAL_POINTS` and `CCT_CAL_TABLE` lines for you (cells B2 and B3). The yellow cells are example values from this wand: **replace them with your own** captures.
 - **Accuracy:** leave-one-out testing gives about **±70 K max (44 K rms)** for CCT.
 - **Duv is not corrected.** The Duv columns are 0, because a Duv correction made it worse with this data. Expect AS7341 Duv to be good to about ±0.005, so use a Duv tolerance of about ±0.010, or judge on CCT only.
@@ -126,12 +127,26 @@ static const float CCT_CAL_TABLE[][4] = {
   1. Hold the wand steady on each light and send `c <Everfine CCT> <Everfine Duv>` on the wand's Serial Monitor.
   2. Add the points to the table **in ascending raw-CCT order**, update `CCT_CAL_POINTS`, and re-flash the display.
 
+### Spare wand
+
+Every set of AS7341s reads a little differently, so each wand has its own sensor correction and calibration table:
+
+| | Wand sketch | Display sketch |
+|---|---|---|
+| Wand 1 | `WAND_ID 1`: its `SENSOR_GAIN` table | `CCT_CAL_TABLE` |
+| Wand 2 (spare) | `WAND_ID 2`: its own `SENSOR_GAIN` table (correction off until measured) | `CCT_CAL_TABLE_W2` (set `CCT_CAL_POINTS_W2` once filled in) |
+
+- The display picks the table from the wand ID in each packet, so either wand works without re-flashing the display. When the wand changes it says **Now using wand N** and restarts the average.
+- Until wand 2 is calibrated it uses wand 1's table, and the top bar shows **WAND 2 NOT CALIBRATED** in orange.
+- To calibrate it, flash it with `WAND_ID 2` and capture the same lights with the `c` command. The `CALRAW` lines give its `SENSOR_GAIN` table, and the `CAL` lines its `CCT_CAL_TABLE_W2`.
+- **Only switch on one wand at a time.** The display accepts either, so two wands on together would mix their readings.
+
 ---
 
 ## Operation
 
 1. Switch the fittings on and let them **warm up for at least 5 minutes**: LED colour drifts while a fitting heats up. The display shows this reminder at power-up; tap **OK, GOT IT** to start (the time is `WARMUP_MINUTES` in the display sketch).
-2. Turn the wand on. The display shows **WAND 1** with signal strength once packets arrive.
+2. Turn the wand on. The display shows **WAND 1** (or **WAND 2** for the spare) with signal strength once packets arrive.
 3. Pick the target CCT under **COUNTS**, or use **Use current reading** to take it from a reference fitting.
 4. Put the wand flush on the fitting and press **MEASURE**. Hold it still until the result appears.
 5. Read **PASS / FAIL**, then press **MEASURE NEXT** for the next fitting.
@@ -139,6 +154,10 @@ static const float CCT_CAL_TABLE[][4] = {
 7. **SHOW / HIDE CHANNELS** switches between the spectrum view and a large-digit view.
 
 The wand goes to sleep after a while in the dark. Tap the screen to wake it.
+
+Warm-up reminder at power-up:
+
+![Warm-up reminder](docs/ui_warmup.png)
 
 | Fail result | One sensor missing |
 |---|---|
@@ -165,5 +184,6 @@ The wand goes to sleep after a while in the dark. Tap the screen to wake it.
 ## Possible next steps
 
 - A 6000–6500 K calibration point
+- Calibrate the spare wand (wand 2)
 - Battery level on the display (voltage divider on A0)
 - SD-card results log with job numbers

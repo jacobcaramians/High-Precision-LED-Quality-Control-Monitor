@@ -68,7 +68,9 @@
 #include <Adafruit_AS7341.h>
 
 // ─── Settings ────────────────────────────────────────────────────────────────
-#define WAND_ID              1      // shown on the display's link label
+#define WAND_ID              1      // 1 = main wand, 2 = spare. Picks this wand's
+                                    // sensor correction below, and the display
+                                    // uses it to pick this wand's calibration
 #define WIFI_CHANNEL         1      // must match WIFI_CHANNEL on the display
 #define SEND_INTERVAL_MS     500    // 2 packets a second
 #define POWER_MODE           0      // 0 always on, 1 radio sleep, 2 light sleep
@@ -98,18 +100,34 @@ static const uint8_t SENSOR_MUX_CH[NUM_SENSORS] = {0, 1, 2};   // mux channel of
 // three sensors disagreed by up to ~400 K on cool white. Every channel is
 // divided by these before the sensors are averaged (and before the sensor
 // spread / MISMATCH check), which brings the spread down to ~60 K.
-// Worked out from the 7 calibration captures (CALRAW lines); the overall
-// average is unchanged, so the display's CCT_CAL_TABLE still applies.
-// The numbers belong to the PHYSICAL sensor on each mux channel: if a sensor
-// is replaced or moved to another channel, set USE_SENSOR_GAINS to 0 until
-// they're recalculated from new CALRAW captures.
+// Worked out from the calibration captures (CALRAW lines); the overall
+// average is unchanged, so the display's calibration table still applies.
+// The numbers belong to the PHYSICAL sensors of ONE wand, on each mux
+// channel, so each wand has its own table, picked by WAND_ID. If a sensor is
+// replaced or moved to another channel, set that wand's USE_SENSOR_GAINS to 0
+// until they're recalculated from new CALRAW captures.
 // Order: F1 F2 F3 F4 Clear NIR F5 F6 F7 F8 Clear NIR (the AS7341 read order)
+#if WAND_ID == 1
+// Wand 1: from its 7 calibration captures, 2026-12-04/07
 #define USE_SENSOR_GAINS     1
 static const float SENSOR_GAIN[3][12] = {
   {0.9811f, 0.9486f, 0.9801f, 1.0046f, 0.9785f, 0.9610f, 1.0181f, 1.0053f, 1.0528f, 1.0095f, 0.9785f, 0.9610f},  // sensor 1 (mux ch 0)
   {0.9914f, 1.0260f, 1.0079f, 0.9988f, 1.0034f, 0.9701f, 0.9928f, 0.9970f, 0.9959f, 0.9902f, 1.0034f, 0.9701f},  // sensor 2 (mux ch 1)
   {1.0271f, 1.0255f, 1.0120f, 0.9965f, 1.0178f, 1.0671f, 0.9894f, 0.9977f, 0.9520f, 0.9998f, 1.0178f, 1.0671f},  // sensor 3 (mux ch 2)
 };
+#elif WAND_ID == 2
+// Wand 2 (spare): NOT MEASURED YET. Capture its 7 lights with the c command,
+// work out its numbers from the CALRAW lines, paste them here and set
+// USE_SENSOR_GAINS to 1.
+#define USE_SENSOR_GAINS     0
+static const float SENSOR_GAIN[3][12] = {
+  {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},  // sensor 1 (mux ch 0)
+  {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},  // sensor 2 (mux ch 1)
+  {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},  // sensor 3 (mux ch 2)
+};
+#else
+#error "WAND_ID must be 1 or 2 (add a SENSOR_GAIN table for a new wand)"
+#endif
 #define SENSOR_RETRY_MS      5000   // re-try a missing sensor this often
 
 // ─── Deep sleep when idle (any POWER_MODE) ──────────────────────────────────
@@ -973,6 +991,8 @@ void setup() {
   Serial.printf("Ready: wand %d, channel %d, %u-byte packets every %d ms, power mode %d (%s)\n",
                 WAND_ID, WIFI_CHANNEL, (unsigned)sizeof(struct_message), SEND_INTERVAL_MS,
                 POWER_MODE, MODE_NAME[POWER_MODE]);
+  Serial.println(USE_SENSOR_GAINS ? "Sensor correction: ON (this wand's SENSOR_GAIN table)"
+                                  : "Sensor correction: OFF (not measured for this wand yet)");
 #if POWER_MODE == 2
   if (awake_window_ms)
     Serial.printf("Staying fully awake for %lu s for uploads / Serial, then light-sleeping.\n",
