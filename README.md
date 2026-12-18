@@ -30,7 +30,7 @@ A wireless hand-held **wand** carries three AS7341 11-channel spectral sensors. 
 - **Steady MEASURE.** A measurement is only accepted when the reading stays steady: CCT within 60 K or 2 %, Duv within 0.003, brightness within 15 %. It gives up after 12 s.
 - **Results can't be mistaken for the next test.** A result clears itself when the light changes, and the button changes to **MEASURE NEXT**.
 - **Calibration is hardcoded** (`CCT_CAL_TABLE` in the display sketch), so operators can't change it from the screen.
-- **A spare wand can be used.** Each wand sends its ID, and the display picks that wand's own calibration table (see [Spare wand](#spare-wand)).
+- **A spare wand can be used.** Each wand sends its ID, and the display picks that wand's own calibration table. A button on the main screen switches between the wands, and if the wand in use goes quiet the display looks for the other one (see [Spare wand](#spare-wand)).
 
 ---
 
@@ -71,7 +71,7 @@ Schematic:
 | Folder | Board | What it is |
 |---|---|---|
 | `firmware/Spectral_Display/` | CrowPanel ESP32-S3 | Receiver, CCT/Duv maths, calibration, LVGL UI. Keep `cct_big_96.c` (the large-digit font) in the same folder as the `.ino`. |
-| `firmware/Spectral_Wand_XIAO/` | XIAO ESP32C3 | Reads the sensors, auto-gain, sensor checks, ESP-NOW transmit, deep sleep. Set `WAND_ID` (1 or 2) before flashing. `USE_DUMMY_DATA 1` sends simulated readings for testing without sensors |
+| `firmware/Spectral_Wand_XIAO/` | XIAO ESP32C3 | Reads the sensors, auto-gain, sensor checks, ESP-NOW transmit, deep sleep. Set `WAND_ID` (`MAIN_WAND` or `SPARE_WAND`) before flashing. `USE_DUMMY_DATA 1` sends simulated readings for testing without sensors |
 
 ### Arduino IDE settings
 
@@ -107,25 +107,33 @@ Both sketches use **ESP-NOW on Wi-Fi channel 1** (`WIFI_CHANNEL`, must match on 
 
 ## Calibration
 
-The XYZ matrix comes from the AS7341 filter curves. A piecewise-linear table then corrects the CCT against an Everfine reference:
+The XYZ matrix comes from the AS7341 filter curves. Each wand then has its own table that corrects the CCT against an Everfine reference (`CCT_CAL_TABLE` for wand 1, `CCT_CAL_TABLE_SPARE` for the spare wand):
 
 ```cpp
 // firmware/Spectral_Display/Spectral_Display.ino
 static const float CCT_CAL_TABLE[][4] = {
   // raw CCT, Everfine CCT, raw Duv, Everfine Duv
-  {2592.0f, 2281.0f, 0.0f, 0.0f},
+  {2000.0f, 1712.0f, 0.0f, 0.0f},
   ...
 };
 ```
 
-- **Wand 1: 7 points, 2281 – 5413 K.** The raw readings are in `calibration/calibration_points.csv`.
-- **Calibration sheet:** `CCT Tester calibration sheet.xlsx` holds the same points and builds the `CCT_CAL_POINTS` and `CCT_CAL_TABLE` lines for you (cells B2 and B3). The yellow cells are example values from this wand: **replace them with your own** captures.
-- **Accuracy:** leave-one-out testing gives about **±70 K max (44 K rms)** for CCT.
+- **Two kinds of LED.** Production fittings are a mix of standard LEDs and red-heavy (higher-CRI) LEDs. With the same Everfine CCT, the AS7341 reads the red-heavy ones warmer, by up to about 150 K. No correction tested (separate tables, a red-content term, a refitted colour matrix) could tell the two kinds apart with the data so far.
+- **Current calibration (2026-12-18):** one straight-line correction per wand, fitted to all the captures of both kinds of LED.
+
+  | | Standard LEDs | Red-heavy LEDs |
+  |---|---|---|
+  | Wand 1 | 7 lights, within about ±60 K | not captured yet |
+  | Spare wand | 5 lights, −21 to +73 K | 3 lights: −22, −86, −115 K |
+
+  Leave-one-light-out testing puts the expected error at about ±90 K on standard LEDs and 0–140 K warm on red-heavy LEDs. **More red-heavy, production-type captures (on both wands) are what would improve this.**
+- **Data:** `calibration/calibration_points.csv` (wand 1) and `calibration/spare_wand_points.csv` (spare wand, with the LED type of each light).
+- **Calibration sheet:** `CCT Tester calibration sheet.xlsx` holds wand 1's original 7 points and builds table lines from them (cells B2 and B3). The yellow cells are example values: **replace them with your own** captures.
 - **Duv is not corrected.** The Duv columns are 0, because a Duv correction made it worse with this data. Expect AS7341 Duv to be good to about ±0.005, so use a Duv tolerance of about ±0.010, or judge on CCT only.
-- **Sensor correction:** `SENSOR_GAIN` in the wand sketch was calculated from the `CALRAW` lines of the same 7 captures. It belongs to the physical sensor on each mux channel. If a sensor is replaced or moved, set `USE_SENSOR_GAINS` to 0 until it's recalculated. `CALRAW` lines are always printed uncorrected for this reason.
+- **Sensor correction:** `SENSOR_GAIN` in the wand sketch (one table per wand) is calculated from the `CALRAW` lines of the captures. It belongs to the physical sensor on each mux channel. If a sensor is replaced or moved, set that wand's `USE_SENSOR_GAINS` to 0 until it's recalculated. `CALRAW` lines are always printed uncorrected for this reason.
 - **To recalibrate:**
-  1. Hold the wand steady on each light and send `c <Everfine CCT> <Everfine Duv>` on the wand's Serial Monitor.
-  2. Add the points to the table **in ascending raw-CCT order**, update `CCT_CAL_POINTS`, and re-flash the display.
+  1. Warm the lights up for 5 minutes, unplug the display (so it can't send the wand to sleep), hold the wand steady on each light and send `c <Everfine CCT> <Everfine Duv>` on the wand's Serial Monitor.
+  2. Rebuild the wand's table from the `CAL` lines, update its `..._POINTS` count, and re-flash the display.
 
 ### Spare wand
 
@@ -133,20 +141,23 @@ Every set of AS7341s reads a little differently, so each wand has its own sensor
 
 | | Wand sketch | Display sketch |
 |---|---|---|
-| Wand 1 | `WAND_ID 1`: its `SENSOR_GAIN` table | `CCT_CAL_TABLE` |
-| Wand 2 (spare) | `WAND_ID 2`: its own `SENSOR_GAIN` table (correction off until measured) | `CCT_CAL_TABLE_W2` (set `CCT_CAL_POINTS_W2` once filled in) |
+| Wand 1 | `#define WAND_ID MAIN_WAND`: its `SENSOR_GAIN` table | `CCT_CAL_TABLE` |
+| Spare wand | `#define WAND_ID SPARE_WAND`: its own `SENSOR_GAIN` table | `CCT_CAL_TABLE_SPARE` |
 
-- The display picks the table from the wand ID in each packet, so either wand works without re-flashing the display. When the wand changes it says **Now using wand N** and restarts the average.
-- Until wand 2 is calibrated it uses wand 1's table, and the top bar shows **WAND 2 NOT CALIBRATED** in orange.
-- To calibrate it, flash it with `WAND_ID 2` and capture the same lights with the `c` command. The `CALRAW` lines give its `SENSOR_GAIN` table, and the `CAL` lines its `CCT_CAL_TABLE_W2`.
-- **Only switch on one wand at a time.** The display accepts either, so two wands on together would mix their readings.
+- **Switching:** the **⇄ SPARE WAND** / **⇄ WAND 1** button in the top bar wakes the other wand and puts the current one to sleep. The display remembers which wand is in use after power-off.
+- **Only one wand is used at a time.** If the other wand is also on, the display ignores its readings and sends it to sleep (**"Spare wand was also on: sending it to sleep"**). The wands have no power switch, so this is how the extra one is turned off.
+- **Wand not detected:** if the wand in use goes quiet without saying it's going to sleep (flat battery, out of range), the display shows **WAND 1 NOT DETECTED** (or **SPARE WAND NOT DETECTED**), calls both wands, and switches to whichever answers. If none answers it searches again every 30 s, or on **SEARCH NOW**.
+- A wand that goes to sleep normally (5 minutes in the dark) shows the usual sleep popup instead, and a tap wakes only the wand in use.
+- The top bar shows which wand is in use (**WAND 1** / **SPARE WAND**), and **UNCALIBRATED** in orange if that wand has no table of its own. The `MEASURE` lines on the display's Serial Monitor end with `wand,1` or `wand,spare`.
+
+![Wand not detected](docs/ui_not_detected.png)
 
 ---
 
 ## Operation
 
 1. Switch the fittings on and let them **warm up for at least 5 minutes**: LED colour drifts while a fitting heats up. The display shows this reminder at power-up; tap **OK, GOT IT** to start (the time is `WARMUP_MINUTES` in the display sketch).
-2. Turn the wand on. The display shows **WAND 1** (or **WAND 2** for the spare) with signal strength once packets arrive.
+2. Turn the wand on. The display shows **WAND 1** (or **SPARE WAND**) with signal strength once packets arrive.
 3. Pick the target CCT under **COUNTS**, or use **Use current reading** to take it from a reference fitting.
 4. Put the wand flush on the fitting and press **MEASURE**. Hold it still until the result appears.
 5. Read **PASS / FAIL**, then press **MEASURE NEXT** for the next fitting.
@@ -183,7 +194,6 @@ Warm-up reminder at power-up:
 
 ## Possible next steps
 
-- A 6000–6500 K calibration point
-- Calibrate the spare wand (wand 2)
+- More red-heavy, production-type calibration captures on both wands, and a 6000–6500 K point
 - Battery level on the display (voltage divider on A0)
 - SD-card results log with job numbers

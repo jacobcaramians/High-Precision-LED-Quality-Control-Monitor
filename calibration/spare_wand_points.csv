@@ -1,0 +1,9 @@
+everfine_cct_k,everfine_duv,probe_raw_cct_k,probe_raw_duv,led_type,note
+2281,0.0029,2559,0.0041,standard,
+2695,0.0019,2956,0.0041,standard,
+2893,-0.0023,3144,0.0010,standard,Everfine Duv taken from the wand 1 capture of the same light
+4962,0.0027,5213,-0.0031,standard,
+5413,-0.0080,5579,-0.0015,standard,
+2733,0.0036,2852,0.0011,production (red-heavy),
+3054,-0.0006,3131,-0.0014,production (red-heavy),
+2938,0.0009,3118,-0.0018,production (red-heavy),
