@@ -128,7 +128,7 @@ static const float CCT_CAL_TABLE[][4] = {
 
   Leave-one-light-out testing puts the expected error at about ±90 K on standard LEDs and 0–140 K warm on red-heavy LEDs. **More red-heavy, production-type captures (on both wands) are what would improve this.**
 - **Data:** `calibration/calibration_points.csv` (wand 1) and `calibration/spare_wand_points.csv` (spare wand, with the LED type of each light).
-- **Calibration sheet:** `CCT Tester calibration sheet.xlsx` holds wand 1's original 7 points and builds table lines from them (cells B2 and B3). The yellow cells are example values: **replace them with your own** captures.
+- **Calibration sheet:** `CCT Tester calibration sheet.xlsx` holds every capture for both wands (with LED type), the raw counts, and a **Firmware tables** sheet that turns each wand's offset and slope into the exact `CCT_CAL_TABLE` / `CCT_CAL_TABLE_SPARE` lines (cells B19 and B20) and checks every captured light against them. The yellow cells are this unit's values: **replace them with your own** captures.
 - **Duv is not corrected.** The Duv columns are 0, because a Duv correction made it worse with this data. Expect AS7341 Duv to be good to about ±0.005, so use a Duv tolerance of about ±0.010, or judge on CCT only.
 - **Sensor correction:** `SENSOR_GAIN` in the wand sketch (one table per wand) is calculated from the `CALRAW` lines of the captures. It belongs to the physical sensor on each mux channel. If a sensor is replaced or moved, set that wand's `USE_SENSOR_GAINS` to 0 until it's recalculated. `CALRAW` lines are always printed uncorrected for this reason.
 - **To recalibrate:**
