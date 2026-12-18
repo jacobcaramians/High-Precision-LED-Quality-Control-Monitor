@@ -68,9 +68,13 @@
 #include <Adafruit_AS7341.h>
 
 // ─── Settings ────────────────────────────────────────────────────────────────
-#define WAND_ID              1      // 1 = main wand, 2 = spare. Picks this wand's
-                                    // sensor correction below, and the display
-                                    // uses it to pick this wand's calibration
+#define MAIN_WAND            1
+#define SPARE_WAND           2
+#define WAND_ID              MAIN_WAND   // MAIN_WAND (wand 1) or SPARE_WAND. Picks
+                                    // this wand's sensor correction below, and
+                                    // the display uses it to pick this wand's
+                                    // calibration
+#define WAND_NAME            (WAND_ID == SPARE_WAND ? "spare wand" : "wand 1")
 #define WIFI_CHANNEL         1      // must match WIFI_CHANNEL on the display
 #define SEND_INTERVAL_MS     500    // 2 packets a second
 #define POWER_MODE           0      // 0 always on, 1 radio sleep, 2 light sleep
@@ -107,7 +111,7 @@ static const uint8_t SENSOR_MUX_CH[NUM_SENSORS] = {0, 1, 2};   // mux channel of
 // replaced or moved to another channel, set that wand's USE_SENSOR_GAINS to 0
 // until they're recalculated from new CALRAW captures.
 // Order: F1 F2 F3 F4 Clear NIR F5 F6 F7 F8 Clear NIR (the AS7341 read order)
-#if WAND_ID == 1
+#if WAND_ID == MAIN_WAND
 // Wand 1: from its 7 calibration captures, 2026-12-04/07
 #define USE_SENSOR_GAINS     1
 static const float SENSOR_GAIN[3][12] = {
@@ -115,18 +119,18 @@ static const float SENSOR_GAIN[3][12] = {
   {0.9914f, 1.0260f, 1.0079f, 0.9988f, 1.0034f, 0.9701f, 0.9928f, 0.9970f, 0.9959f, 0.9902f, 1.0034f, 0.9701f},  // sensor 2 (mux ch 1)
   {1.0271f, 1.0255f, 1.0120f, 0.9965f, 1.0178f, 1.0671f, 0.9894f, 0.9977f, 0.9520f, 0.9998f, 1.0178f, 1.0671f},  // sensor 3 (mux ch 2)
 };
-#elif WAND_ID == 2
-// Wand 2 (spare): NOT MEASURED YET. Capture its 7 lights with the c command,
-// work out its numbers from the CALRAW lines, paste them here and set
-// USE_SENSOR_GAINS to 1.
-#define USE_SENSOR_GAINS     0
+#elif WAND_ID == SPARE_WAND
+// Spare wand: from its 7 calibration captures, 2026-12-18. Sensor spread
+// on those lights: up to 681 K before, 10-40 K after (166 K on the 5413 K
+// light, tested leaving each light out)
+#define USE_SENSOR_GAINS     1
 static const float SENSOR_GAIN[3][12] = {
-  {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},  // sensor 1 (mux ch 0)
-  {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},  // sensor 2 (mux ch 1)
-  {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},  // sensor 3 (mux ch 2)
+  {0.9598f, 0.9504f, 0.9583f, 0.9959f, 0.8565f, 1.0279f, 1.0091f, 1.0257f, 1.0487f, 1.0521f, 0.8565f, 1.0282f},  // sensor 1 (mux ch 0)
+  {1.0061f, 1.0039f, 0.9982f, 1.0004f, 1.0466f, 0.9329f, 1.0073f, 0.9955f, 0.9876f, 1.0011f, 1.0466f, 0.9328f},  // sensor 2 (mux ch 1)
+  {1.0347f, 1.0470f, 1.0444f, 1.0040f, 1.1018f, 1.0367f, 0.9835f, 0.9785f, 0.9623f, 0.9456f, 1.1018f, 1.0366f},  // sensor 3 (mux ch 2)
 };
 #else
-#error "WAND_ID must be 1 or 2 (add a SENSOR_GAIN table for a new wand)"
+#error "WAND_ID must be MAIN_WAND or SPARE_WAND (add a SENSOR_GAIN table for a new wand)"
 #endif
 #define SENSOR_RETRY_MS      5000   // re-try a missing sensor this often
 
@@ -156,7 +160,7 @@ typedef struct struct_message {
 
 // Short control message: wand says "asleep", display says "wake up"
 #define CTRL_MAGIC 0xC7A5
-enum { CTRL_ASLEEP = 1, CTRL_WAKE = 2 };
+enum { CTRL_ASLEEP = 1, CTRL_WAKE = 2, CTRL_SLEEP = 3 };   // CTRL_SLEEP: display tells a wand to sleep
 typedef struct __attribute__((packed)) {
   uint16_t magic;
   uint8_t  type;
@@ -281,6 +285,7 @@ static void make_dummy_reading(int s, uint32_t now, uint16_t out[NUM_CH]) {
 // ═════════════════════════════════════════════════════════════════════════════
 
 static volatile bool wake_heard = false;    // display sent CTRL_WAKE
+static volatile bool sleep_asked = false;   // display sent CTRL_SLEEP (another wand is in use)
 static bool wifi_stopped = false;           // true after radio_stop()
 static uint32_t awake_window_ms = AWAKE_AFTER_BOOT_MS;  // 0 after a deep-sleep wake
 
@@ -300,13 +305,17 @@ static bool radio_ok(esp_err_t err, const char *step) {
   return false;
 }
 
-// Runs in the Wi-Fi task: only listens for the display's wake-up message
+// Runs in the Wi-Fi task: listens for the display's wake-up message, and for
+// "go to sleep" (sent when the display is using the other wand)
 static void on_recv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (len != (int)sizeof(ctrl_packet_t)) return;
   ctrl_packet_t c;
   memcpy(&c, data, sizeof(c));
-  if (c.magic == CTRL_MAGIC && c.type == CTRL_WAKE && (c.wand_id == 0 || c.wand_id == WAND_ID))
+  if (c.magic != CTRL_MAGIC) return;
+  if (c.type == CTRL_WAKE && (c.wand_id == 0 || c.wand_id == WAND_ID))
     wake_heard = true;
+  else if (c.type == CTRL_SLEEP && c.wand_id == WAND_ID)
+    sleep_asked = true;
 }
 
 // Start Wi-Fi (if stopped), set the channel and bring up ESP-NOW + broadcast peer.
@@ -330,8 +339,8 @@ static bool radio_start(bool listen) {
   esp_err_t e = esp_now_add_peer(&peer);
   if (e != ESP_ERR_ESPNOW_EXIST && !radio_ok(e, "esp_now_add_peer")) return false;
 
-  if (listen) {
-    esp_wifi_set_ps(WIFI_PS_NONE);
+  if (listen || POWER_MODE == 0) {
+    esp_wifi_set_ps(WIFI_PS_NONE);             // receiver always on: hears "go to sleep"
   } else if (POWER_MODE == 1) {
     // Radio sleep: the wand doesn't need to receive while measuring, so keep
     // the receiver off. Sending still wakes the radio automatically.
@@ -799,7 +808,8 @@ static int cal_count = 0;
 
 
 static void cal_capture(float ef_cct, float ef_duv) {
-  Serial.println(">> Calibration capture: hold the wand still...");
+  Serial.printf(">> Calibration capture, %s (sensor correction %s): hold the wand still...\n",
+                WAND_ID == SPARE_WAND ? "SPARE WAND" : "WAND 1", USE_SENSOR_GAINS ? "on" : "off");
   uint16_t tmp[NUM_CH];
   read_sensors(tmp);                                       // settle the gain first
   if (!sens_ok_mask) { Serial.println("!! No sensors answering: capture cancelled"); return; }
@@ -907,7 +917,7 @@ static void deep_sleep_now() {
 
 // Tell the display, then deep-sleep. Called after the idle timeout.
 static void enter_deep_sleep(int locked_scene_now) {
-  Serial.println(">> Low light and no change: deep-sleeping. Tap the display to wake.");
+  Serial.println(">> Deep-sleeping. Tap the display to wake.");
   Serial.flush();
   if (radio_running || radio_start(false)) {
     for (int i = 0; i < 3; i++) send_ctrl(CTRL_ASLEEP);    // 3x in case one is lost
@@ -988,8 +998,8 @@ void setup() {
 
   randomSeed(esp_random());
   static const char *MODE_NAME[] = {"always on", "radio sleep", "light sleep"};
-  Serial.printf("Ready: wand %d, channel %d, %u-byte packets every %d ms, power mode %d (%s)\n",
-                WAND_ID, WIFI_CHANNEL, (unsigned)sizeof(struct_message), SEND_INTERVAL_MS,
+  Serial.printf("Ready: %s, channel %d, %u-byte packets every %d ms, power mode %d (%s)\n",
+                WAND_NAME, WIFI_CHANNEL, (unsigned)sizeof(struct_message), SEND_INTERVAL_MS,
                 POWER_MODE, MODE_NAME[POWER_MODE]);
   Serial.println(USE_SENSOR_GAINS ? "Sensor correction: ON (this wand's SENSOR_GAIN table)"
                                   : "Sensor correction: OFF (not measured for this wand yet)");
@@ -1036,11 +1046,21 @@ static void check_idle(uint32_t now, const uint16_t ch[NUM_CH]) {
     idle_since = now;
     return;
   }
-  if (now - idle_since >= IDLE_BEFORE_SLEEP_MS) enter_deep_sleep(locked_scene);
+  if (now - idle_since >= IDLE_BEFORE_SLEEP_MS) {
+    Serial.println(">> Low light and no change.");
+    enter_deep_sleep(locked_scene);
+  }
 #endif
 }
 
 void loop() {
+  // ── The display is using the other wand: go to sleep until called ────────
+  if (sleep_asked) {
+    sleep_asked = false;
+    Serial.printf(">> The display is using another wand: %s going to sleep.\n", WAND_NAME);
+    enter_deep_sleep(locked_scene);           // wakes only when the display calls this wand
+  }
+
   // ── Serial commands: 0 = auto, 1-9 = lock scene, d = dark ─────────────────
 #if !USE_DUMMY_DATA
   // A command with no line ending (Serial Monitor set to "No line ending"): run it after 300 ms

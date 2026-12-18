@@ -19,11 +19,11 @@
  *    - Wand link status, HOLD and COUNTS / % OF PEAK buttons
  *
  *  CALIBRATION: XYZ_MATRIX below was computed from the AS7341 datasheet filter
- *  curves. CCT_CAL_TABLE then corrects the CCT against an Everfine reference
- *  (7 points, 2281-5413 K, leave-one-out error about ±70 K max). The table's
- *  Duv columns are 0: correcting Duv made it worse with this data, so Duv is
+ *  curves. Each wand's table (CCT_CAL_TABLE, CCT_CAL_TABLE_SPARE) then corrects
+ *  the CCT against an Everfine reference: about ±90 K on standard LEDs, and
+ *  90-140 K warm on red-heavy (production-type) LEDs - see the tables. Duv is
  *  shown uncorrected (AS7341 Duv is good to about ±0.005).
- *  The table is hardcoded on purpose so it can't be changed from the screen.
+ *  The tables are hardcoded on purpose so they can't be changed from the screen.
  *
  *  Arduino IDE: ESP32S3 Dev Module, PSRAM: OPI PSRAM, Flash 4MB, Huge APP,
  *               USB CDC On Boot: DISABLED (touch uses the USB pins, GPIO19/20)
@@ -48,6 +48,11 @@ using namespace esp_panel::drivers;
 #define WIFI_CHANNEL         1      // must match the wand
 #define EXPECTED_WAND_ID     0      // 0 = accept any wand
 #define LINK_TIMEOUT_MS      2000   // no packet for this long = NO SIGNAL (wand sends 2/s)
+#define WAND_LOST_MS         6000   // silent this long (and it didn't say it was going
+                                    // to sleep) = NOT DETECTED: search for a wand
+#define SEARCH_BURST_MS      8000   // each search calls for this long (a sleeping wand
+                                    // listens every 5 s)
+#define SEARCH_RETRY_MS      30000  // nothing found: search again this often
 #define WAND_SLEEP_CHECK_MS  5000   // must match SLEEP_CHECK_MS in the wand
 #define WAKE_BURST_MS        (WAND_SLEEP_CHECK_MS + 3000)  // keep calling the wand this long
 #define WAKE_SEND_EVERY_MS   20     // wake-up message rate while calling
@@ -99,7 +104,7 @@ typedef struct struct_message {
 
 // Short control message: wand says "asleep", display says "wake up"
 #define CTRL_MAGIC 0xC7A5
-enum { CTRL_ASLEEP = 1, CTRL_WAKE = 2 };
+enum { CTRL_ASLEEP = 1, CTRL_WAKE = 2, CTRL_SLEEP = 3 };   // CTRL_SLEEP: display tells a wand to sleep
 typedef struct __attribute__((packed)) {
   uint16_t magic;
   uint8_t  type;
@@ -199,41 +204,62 @@ static const float XYZ_MATRIX[3][8] = {
 // so the table is picked by the wand ID in each packet (WAND_ID in the wand
 // sketch). A wand with no table of its own uses wand 1's.
 //
-// WAND 1: calibrated 2026-12-04/07 against the Everfine, 7 lights 2281-5413 K.
-// Cross-checked (each light predicted without itself): CCT within +/-72 K
-// (rms 44 K). Duv correction is OFF (Duv columns equal): tested on the same
-// lights it made Duv worse (rms 0.0069 corrected vs 0.0043 uncorrected),
-// because the Duv error changes from light to light, not with CCT.
-static const int   CCT_CAL_POINTS = 7;
+// CALIBRATION, 2026-12-18. Fitted to all Everfine captures of BOTH kinds of
+// LED: 7 standard lights (both wands) and 3 red-heavy, production-type lights
+// (spare wand). Production is a mix of the two, and no correction tested
+// (tables, red-content terms, a refitted colour matrix) could tell them apart
+// with this data, so each wand gets one straight-line correction that sits
+// between them. Expected error, from leave-one-light-out tests:
+//   standard LEDs        within about +/-90 K
+//   red-heavy LEDs       0 to 120 K warm (CCT too low), depending on the LED
+// More production-type captures would let this be improved.
+// Duv correction is OFF (Duv columns equal): it made Duv worse.
+//
+// WAND 1
+static const int   CCT_CAL_POINTS = 6;
 static const float CCT_CAL_TABLE[][4] = {
-  {2592.0f, 2281.0f, 0.0f, 0.0f},
-  {3000.0f, 2695.0f, 0.0f, 0.0f},
-  {3202.0f, 2893.0f, 0.0f, 0.0f},
-  {3521.0f, 3301.0f, 0.0f, 0.0f},
-  {3845.0f, 3632.0f, 0.0f, 0.0f},
-  {5263.0f, 4962.0f, 0.0f, 0.0f},
-  {5647.0f, 5413.0f, 0.0f, 0.0f},
+  {2000.0f, 1712.0f, 0.0f, 0.0f},
+  {3000.0f, 2722.0f, 0.0f, 0.0f},
+  {4000.0f, 3731.0f, 0.0f, 0.0f},
+  {5000.0f, 4740.0f, 0.0f, 0.0f},
+  {6000.0f, 5750.0f, 0.0f, 0.0f},
+  {7000.0f, 6759.0f, 0.0f, 0.0f},
+};
+// Wand 1's previous table (standard LEDs only, 2026-12-07), for reference:
+//   {2592,2281} {3000,2695} {3202,2893} {3521,3301} {3845,3632} {5263,4962} {5647,5413}
+
+// SPARE WAND (its own sensor correction is in the wand sketch). Includes a
+// third production-type light (2938 K, added 2026-12-18 afternoon).
+static const int   CCT_CAL_POINTS_SPARE = 6;
+static const float CCT_CAL_TABLE_SPARE[][4] = {
+  {2000.0f, 1790.0f, 0.0f, 0.0f},
+  {3000.0f, 2799.0f, 0.0f, 0.0f},
+  {4000.0f, 3807.0f, 0.0f, 0.0f},
+  {5000.0f, 4816.0f, 0.0f, 0.0f},
+  {6000.0f, 5824.0f, 0.0f, 0.0f},
+  {7000.0f, 6833.0f, 0.0f, 0.0f},
 };
 
-// WAND 2 (spare): NOT CALIBRATED YET. Set CCT_CAL_POINTS_W2 to the number of
-// rows once its table is filled in. While it's 0, wand 2 uses wand 1's table
-// (roughly right, but expect a few hundred K of error) and the screen says so.
-static const int   CCT_CAL_POINTS_W2 = 0;
-static const float CCT_CAL_TABLE_W2[][4] = {
-  {0.0f, 0.0f, 0.0f, 0.0f},
-};
+// Wand IDs (WAND_ID in the wand sketch): 1 = wand 1, 2 = the spare wand
+#define MAIN_WAND   1
+#define SPARE_WAND  2
+
+// Names shown on screen and in the Serial Monitor
+static const char *wand_name(uint8_t id) { return id == SPARE_WAND ? "Spare wand" : "Wand 1"; }      // start of a sentence
+static const char *wand_lc(uint8_t id)   { return id == SPARE_WAND ? "the spare wand" : "wand 1"; }  // mid-sentence
+static const char *wand_up(uint8_t id)   { return id == SPARE_WAND ? "SPARE WAND" : "WAND 1"; }      // top bar, titles
 
 static uint8_t cur_wand = 1;                 // wand ID of the latest packet
 static bool    cur_wand_seen = false;        // a packet has set cur_wand
 
 // Calibration table for a wand, and whether it really is that wand's own
 static bool cal_table(uint8_t wand, const float (**t)[4], int *n) {
-  if (wand == 2 && CCT_CAL_POINTS_W2 > 0) { *t = CCT_CAL_TABLE_W2; *n = CCT_CAL_POINTS_W2; return true; }
+  if (wand == SPARE_WAND && CCT_CAL_POINTS_SPARE > 0) { *t = CCT_CAL_TABLE_SPARE; *n = CCT_CAL_POINTS_SPARE; return true; }
   *t = CCT_CAL_TABLE;
   *n = CCT_CAL_POINTS;
   return wand == 1 || wand == 0;
 }
-#define wand_calibrated(w)  ((w) <= 1 || ((w) == 2 && CCT_CAL_POINTS_W2 > 0))
+#define wand_calibrated(w)  ((w) <= 1 || ((w) == SPARE_WAND && CCT_CAL_POINTS_SPARE > 0))
 
 static void counts_to_xyz(const float f[8], double xyz[3]) {
   for (int r = 0; r < 3; r++) {
@@ -335,6 +361,10 @@ static int            rx_bad_len  = 0;
 static uint32_t       rx_wrong_id = 0;
 static uint8_t        rx_mac[6]   = {0};
 static uint32_t       rx_asleep_ms = 0;     // last "wand asleep" message
+static uint8_t        rx_active_wand = 0;   // wand the display is locked onto (0 = none yet)
+static uint8_t        rx_pref_wand   = 1;   // wand in use: the one a tap wakes (kept in NVS)
+static uint8_t        rx_other_wand  = 0;   // another wand heard while locked on
+static uint32_t       rx_other_ms    = 0;   // when it was last heard
 
 static bool espnow_ok = false;
 
@@ -360,6 +390,12 @@ static void cfg_load() {
   cfg_defaults();                            // first boot, or the layout changed
 }
 
+static void wand_pref_load() {
+  rx_pref_wand = prefs.getUChar("wand", 1);
+  if (rx_pref_wand < 1 || rx_pref_wand > 2) rx_pref_wand = 1;
+  cur_wand = rx_pref_wand;
+}
+
 static void cfg_save() {
   prefs.putBytes("cfg", &cfg, sizeof(cfg));
 }
@@ -381,10 +417,20 @@ static lv_obj_t *btn_wake = nullptr, *lbl_wake_btn = nullptr;
 enum WakeUi { WAKE_UI_ASLEEP, WAKE_UI_WAKING, WAKE_UI_FAILED };
 static void set_wake_ui(WakeUi st);
 static uint32_t  wake_until = 0;                              // calling the wand until
+static uint8_t   wake_id    = 0;                              // wand being called (0 = any)
+static bool      wake_any_next = false;                       // after a failed call: call any wand
+static uint8_t   switch_to   = 0;                             // Settings "switch wand": target
+static uint8_t   switch_from = 0;                             // ... and the wand before
+static uint32_t  search_until = 0;                            // NOT DETECTED: calling any wand until
+static uint32_t  search_next  = 0;                            // ... next automatic search
+static bool      search_now   = false;                        // SEARCH NOW pressed
+static void lost_search_cb(lv_event_t *e) { search_now = true; }
 static void build_wake_layer();
 static lv_obj_t *lbl_cct, *lbl_cct_sub, *lbl_std, *lbl_std_sub;
 static lv_obj_t *btn_hold, *lbl_hold, *btn_scale, *lbl_scale;
 static lv_obj_t *card_cct, *card_std, *lbl_std_title, *lbl_cct_title, *lbl_counts, *btn_gear;
+static lv_obj_t *btn_switch_main = nullptr, *lbl_switch_main = nullptr;   // top bar: switch wand
+static lv_obj_t *lost_layer = nullptr, *lbl_lost_title, *lbl_lost_msg, *btn_lost;  // NOT DETECTED popup
 static lv_obj_t *dd_main = nullptr;                           // target picker (main screen)
 static lv_obj_t *btn_chan = nullptr, *lbl_chan = nullptr;     // show / hide channels
 static lv_obj_t *lbl_toast = nullptr;                         // short messages
@@ -393,6 +439,7 @@ static lv_obj_t *set_panel = nullptr;                         // Settings screen
 static lv_obj_t *warm_layer = nullptr;                        // warm-up reminder at power-up
 static void open_settings();
 static void restack();
+static void switch_wand_cb(lv_event_t *e);
 static void show_warmup_reminder();
 
 
@@ -474,7 +521,8 @@ static void on_data_recv(const esp_now_recv_info_t *info, const uint8_t *data, i
     ctrl_packet_t c;
     memcpy(&c, data, sizeof(c));
     if (c.magic == CTRL_MAGIC && c.type == CTRL_ASLEEP &&
-        (EXPECTED_WAND_ID == 0 || c.wand_id == EXPECTED_WAND_ID)) {
+        (EXPECTED_WAND_ID == 0 || c.wand_id == EXPECTED_WAND_ID) &&
+        (rx_active_wand == 0 || c.wand_id == rx_active_wand)) {   // not the spare going to sleep
       rx_asleep_ms = millis();
     }
   } else if (len != (int)sizeof(struct_message)) {
@@ -482,7 +530,15 @@ static void on_data_recv(const esp_now_recv_info_t *info, const uint8_t *data, i
     rx_bad_len = len;
   } else if (EXPECTED_WAND_ID != 0 && data[0] != EXPECTED_WAND_ID) {
     rx_wrong_id++;
+  } else if (rx_active_wand != 0 && data[0] != rx_active_wand && data[0] != rx_pref_wand &&
+             millis() - rx_last_ms < LINK_TIMEOUT_MS) {
+    // Two wands on at once: stay with the one in use, so their readings never
+    // mix (the loop sends the other one to sleep). Another wand is taken only
+    // if it's the one picked in Settings, or once this one goes quiet.
+    rx_other_wand = data[0];
+    rx_other_ms   = millis();
   } else {
+    rx_active_wand = data[0];
     memcpy(&rx_pkt, data, sizeof(rx_pkt));
     memcpy(rx_mac, info->src_addr, 6);
     rx_rssi    = info->rx_ctrl ? info->rx_ctrl->rssi : 0;
@@ -1139,10 +1195,10 @@ static void finish_measure() {
   if (v.pass) cfg.n_pass++; else cfg.n_fail++;
   cfg_save();
   // CSV: number, result, CCT, Duv, raw CCT, raw Duv (for calibration), target, reason, wand
-  Serial.printf("MEASURE,%lu,%s,%.0f,%+.4f,raw_cct,%.0f,raw_duv,%+.4f,%u,%s,wand,%u\n",
+  Serial.printf("MEASURE,%lu,%s,%.0f,%+.4f,raw_cct,%.0f,raw_duv,%+.4f,%u,%s,wand,%s\n",
                 (unsigned long)(cfg.n_pass + cfg.n_fail), v.pass ? "PASS" : "FAIL",
                 cct_state == CCT_OK ? cct_k : 0.0f, cct_duv, cct_raw, duv_raw,
-                cfg.target_k, v.pass ? "" : v.why, cur_wand);
+                cfg.target_k, v.pass ? "" : v.why, cur_wand == SPARE_WAND ? "spare" : "1");
 
   meas_state = MEAS_DONE;
   hold       = true;                         // freeze until the light changes or MEASURE NEXT
@@ -1391,7 +1447,23 @@ static void build_ui() {
 
   lbl_link = make_label(scr, &lv_font_montserrat_14, 0xC0A100);
   label_set(lbl_link, "WAITING FOR WAND");
-  lv_obj_align(lbl_link, LV_ALIGN_TOP_RIGHT, -72, 14);
+  lv_obj_set_width(lbl_link, 215);                        // fixed width: never runs into the counters
+  lv_label_set_long_mode(lbl_link, LV_LABEL_LONG_CLIP);
+  lv_obj_set_style_text_align(lbl_link, LV_TEXT_ALIGN_RIGHT, 0);
+  lv_obj_align(lbl_link, LV_ALIGN_TOP_RIGHT, -206, 14);
+
+  // Switch wand button, left of the gear: wakes the other wand and puts this
+  // one to sleep (the display sends both messages)
+  btn_switch_main = lv_btn_create(scr);
+  lv_obj_set_size(btn_switch_main, 128, 34);
+  lv_obj_align(btn_switch_main, LV_ALIGN_TOP_RIGHT, -70, 5);
+  lv_obj_set_style_radius(btn_switch_main, 8, 0);
+  lv_obj_set_style_bg_color(btn_switch_main, lv_color_hex(0x1B2A4A), 0);
+  lv_obj_set_ext_click_area(btn_switch_main, 6);
+  lv_obj_add_event_cb(btn_switch_main, switch_wand_cb, LV_EVENT_CLICKED, NULL);
+  lbl_switch_main = make_label(btn_switch_main, &lv_font_montserrat_14, 0xD8DCE6);
+  label_set(lbl_switch_main, LV_SYMBOL_SHUFFLE "  SPARE WAND");
+  lv_obj_center(lbl_switch_main);
 
   // Settings (gear) button, top-right corner
   btn_gear = lv_btn_create(scr);
@@ -1544,7 +1616,9 @@ static void set_wake_ui(WakeUi st) {
       lv_obj_add_state(btn_wake, LV_STATE_DISABLED);
       break;
     case WAKE_UI_FAILED:
-      label_set(lbl_wake, "The wand didn't answer.\nCheck it's in range, then try again.");
+      if (wake_id) label_fmt(lbl_wake, "%s didn't answer.\nTRY AGAIN calls either wand.", wand_name(wake_id));
+      else         label_set(lbl_wake, "No wand answered.\nCheck it's in range, then try again.");
+      wake_any_next = true;
       label_color(lbl_wake, 0xFF4D4D);
       label_set(lbl_wake_btn, LV_SYMBOL_REFRESH "  TRY AGAIN");
       lv_obj_clear_state(btn_wake, LV_STATE_DISABLED);
@@ -1554,6 +1628,8 @@ static void set_wake_ui(WakeUi st) {
 
 // "Turn off sleep mode" button: call the wand for WAKE_BURST_MS
 static void wake_btn_cb(lv_event_t *e) {
+  wake_id = wake_any_next ? 0 : rx_pref_wand;   // the wand in use; either after a failed try
+  wake_any_next = false;
   wake_until = millis() + WAKE_BURST_MS;
   if (wake_until == 0) wake_until = 1;
   set_wake_ui(WAKE_UI_WAKING);
@@ -1602,6 +1678,49 @@ static void build_wake_layer() {
 
   set_wake_ui(WAKE_UI_ASLEEP);
   lv_obj_add_flag(wake_layer, LV_OBJ_FLAG_HIDDEN);
+}
+
+// "WAND N NOT DETECTED" popup: dimmed layer + card, like the sleep popup.
+// Built the first time it's needed, then hidden/shown.
+static void lost_search_cb(lv_event_t *e);
+
+static void build_lost_layer() {
+  lost_layer = lv_obj_create(lv_scr_act());
+  lv_obj_remove_style_all(lost_layer);
+  lv_obj_set_size(lost_layer, SCREEN_W, SCREEN_H);
+  lv_obj_set_style_bg_color(lost_layer, lv_color_hex(0x000000), 0);
+  lv_obj_set_style_bg_opa(lost_layer, LV_OPA_60, 0);
+  lv_obj_add_flag(lost_layer, LV_OBJ_FLAG_CLICKABLE);
+  lv_obj_clear_flag(lost_layer, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t *card = lv_obj_create(lost_layer);
+  lv_obj_set_size(card, 520, 300);
+  lv_obj_center(card);
+  lv_obj_set_style_bg_color(card, lv_color_hex(0x0C1222), 0);
+  lv_obj_set_style_border_color(card, lv_color_hex(0xC03939), 0);
+  lv_obj_set_style_border_width(card, 3, 0);
+  lv_obj_set_style_radius(card, 14, 0);
+  lv_obj_set_style_pad_all(card, 20, 0);
+  lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+
+  lbl_lost_title = make_label(card, &lv_font_montserrat_28, 0xFF6B6B);
+  lv_obj_align(lbl_lost_title, LV_ALIGN_TOP_MID, 0, 0);
+  lbl_lost_msg = make_label(card, &lv_font_montserrat_20, 0xE6E9EF);
+  lv_obj_set_style_text_align(lbl_lost_msg, LV_TEXT_ALIGN_CENTER, 0);
+  lv_obj_set_width(lbl_lost_msg, 470);
+  lv_label_set_long_mode(lbl_lost_msg, LV_LABEL_LONG_WRAP);
+  lv_obj_align(lbl_lost_msg, LV_ALIGN_TOP_MID, 0, 52);
+
+  btn_lost = lv_btn_create(card);
+  lv_obj_set_size(btn_lost, 280, 64);
+  lv_obj_align(btn_lost, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_style_radius(btn_lost, 10, 0);
+  lv_obj_set_style_bg_color(btn_lost, lv_color_hex(0x1F7A4D), 0);
+  lv_obj_add_event_cb(btn_lost, lost_search_cb, LV_EVENT_CLICKED, NULL);
+  lv_obj_t *l = make_label(btn_lost, &lv_font_montserrat_20, 0xFFFFFF);
+  label_set(l, LV_SYMBOL_REFRESH "  SEARCH NOW");
+  lv_obj_center(l);
+  lv_obj_add_flag(lost_layer, LV_OBJ_FLAG_HIDDEN);
 }
 
 // Power-up reminder: LED colour drifts while a fitting heats up, so fittings
@@ -1696,6 +1815,8 @@ static void set_backlight(uint8_t pct) {
 
 static void restack() {
   if (set_panel) lv_obj_move_foreground(set_panel);
+  if (lost_layer && !lv_obj_has_flag(lost_layer, LV_OBJ_FLAG_HIDDEN))
+    lv_obj_move_foreground(lost_layer);
   if (warm_layer) lv_obj_move_foreground(warm_layer);
   if (wake_layer && !lv_obj_has_flag(wake_layer, LV_OBJ_FLAG_HIDDEN))
     lv_obj_move_foreground(wake_layer);
@@ -1816,6 +1937,35 @@ static void dim_cb(lv_event_t *e) {
   cfg.dim_sleep = lv_obj_has_state(sw_dim, LV_STATE_CHECKED) ? 1 : 0;
 }
 
+// "Switch to wand N": pick the other wand, wake it; the old one is then sent
+// to sleep automatically once the new one is heard
+static void switch_wand_cb(lv_event_t *e) {
+  if (switch_to) return;                       // already calling
+  uint8_t target = (cur_wand == SPARE_WAND) ? MAIN_WAND : SPARE_WAND;
+  switch_from = cur_wand;
+  switch_to   = target;
+  portENTER_CRITICAL(&rx_lock);
+  rx_pref_wand = target;
+  portEXIT_CRITICAL(&rx_lock);
+  wake_id    = target;
+  wake_until = millis() + WAKE_BURST_MS + 4000;
+  static char msg[48];
+  snprintf(msg, sizeof(msg), "Calling %s...", wand_lc(target));
+  show_toast(msg);
+}
+
+// Top-bar switch button: shows which wand it would switch to
+static void refresh_switch_btn() {
+  if (!lbl_switch_main) return;
+  if (switch_to) {
+    label_set(lbl_switch_main, "CALLING...");
+    lv_obj_add_state(btn_switch_main, LV_STATE_DISABLED);
+  } else {
+    label_set(lbl_switch_main, cur_wand == SPARE_WAND ? LV_SYMBOL_SHUFFLE "  WAND 1" : LV_SYMBOL_SHUFFLE "  SPARE WAND");
+    lv_obj_clear_state(btn_switch_main, LV_STATE_DISABLED);
+  }
+}
+
 static void build_display_tab(lv_obj_t *t) {
   const uint32_t TXT = 0xD8DCE6, DIM = 0x788085;
   s_label(t, 0, 10, &lv_font_montserrat_20, TXT, "Brightness");
@@ -1839,10 +1989,10 @@ static void build_display_tab(lv_obj_t *t) {
 
   char about[240];
   snprintf(about, sizeof(about),
-           "Display MAC   %s\nWi-Fi channel   %d\nCalibration   wand 1: %d points, wand 2: %s (fixed in the code)\n\n"
+           "Display MAC   %s\nWi-Fi channel   %d\nCalibration   wand 1: %d points, spare wand: %s (fixed in the code)\n\n"
            "Settings are saved when you tap DONE and kept after power-off.",
            WiFi.macAddress().c_str(), WIFI_CHANNEL, CCT_CAL_POINTS,
-           CCT_CAL_POINTS_W2 > 0 ? "calibrated" : "not yet");
+           CCT_CAL_POINTS_SPARE > 0 ? "calibrated" : "not yet");
   s_label(t, 0, 160, &lv_font_montserrat_14, DIM, about);
 }
 
@@ -1917,9 +2067,10 @@ void setup() {
   delay(300);
   Serial.println("\n=== AS7341 CCT TESTER (CrowPanel 7.0) ===");
   cfg_load();
-  Serial.printf("Mode: %s, target %u K +/-%u K, Duv +/-0.%03u, calibration points: wand 1 %d, wand 2 %d\n",
+  wand_pref_load();
+  Serial.printf("Mode: %s, target %u K +/-%u K, Duv +/-0.%03u, calibration points: wand 1 %d, spare wand %d\n",
                 cfg.pf_mode ? "PASS/FAIL" : "live", cfg.target_k, cfg.tol_k, cfg.tol_duv_milli,
-                CCT_CAL_POINTS, CCT_CAL_POINTS_W2);
+                CCT_CAL_POINTS, CCT_CAL_POINTS_SPARE);
 
   board = new Board();
   board->init();
@@ -2000,19 +2151,59 @@ void loop() {
   struct_message pkt;
   bool got = false;
   int rssi, bad_len;
-  uint32_t last_rx, count, bad, wrong_id, asleep_ms;
-  uint8_t mac[6];
+  uint32_t last_rx, count, bad, wrong_id, asleep_ms, other_ms;
+  uint8_t mac[6], other_wand;
 
   portENTER_CRITICAL(&rx_lock);
   if (rx_new) { pkt = rx_pkt; rx_new = false; got = true; }
   rssi = rx_rssi;  last_rx = rx_last_ms;  count = rx_count;
   bad = rx_bad_size;  bad_len = rx_bad_len;  wrong_id = rx_wrong_id;
   asleep_ms = rx_asleep_ms;
+  other_wand = rx_other_wand;  other_ms = rx_other_ms;
   memcpy(mac, rx_mac, 6);
   portEXIT_CRITICAL(&rx_lock);
 
   uint32_t now = millis();
   link_ok = (last_rx != 0) && (now - last_rx < LINK_TIMEOUT_MS);
+
+  // Another wand is transmitting too: its readings are ignored, and it's told
+  // to go to sleep (repeated until it goes quiet). It stays asleep until it's
+  // picked in Settings, or a tap can't reach the wand in use.
+  if (other_ms && now - other_ms < 1500) {
+    static uint32_t last_sleep_send = 0, last_other_note = 0;
+    if (now - last_sleep_send >= 300) {
+      last_sleep_send = now;
+      static const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+      ctrl_packet_t c = {CTRL_MAGIC, CTRL_SLEEP, other_wand};
+      esp_now_send(bcast, (const uint8_t *)&c, sizeof(c));
+    }
+    if (last_other_note == 0 || now - last_other_note > 15000) {
+      last_other_note = now;
+      static char omsg[64];
+      snprintf(omsg, sizeof(omsg), "%s was also on: sending it to sleep", wand_name(other_wand));
+      show_toast(omsg);
+      Serial.println(omsg);
+    }
+  }
+
+  // Settings "switch wand": done once the new wand is heard, else give up
+  if (switch_to) {
+    if (cur_wand == switch_to && link_ok) {
+      switch_to = 0;
+    } else if (wake_until == 0) {
+      static char smsg[72];
+      snprintf(smsg, sizeof(smsg), LV_SYMBOL_WARNING "  %s didn't answer: staying on %s",
+               wand_name(switch_to), wand_lc(switch_from));
+      show_toast(smsg);
+      Serial.println(smsg);
+      portENTER_CRITICAL(&rx_lock);
+      rx_pref_wand = switch_from;
+      portEXIT_CRITICAL(&rx_lock);
+      switch_to = 0;
+    }
+  }
+  refresh_switch_btn();
+
 
   // Wand asleep = it said so recently, after its last reading
   bool wand_asleep = !link_ok && asleep_ms != 0 &&
@@ -2021,7 +2212,8 @@ void loop() {
 
   // ── Calling a sleeping wand after a tap ───────────────────────────────────
   if (wake_until) {
-    if (link_ok || (int32_t)(now - wake_until) >= 0) {
+    bool answered = link_ok && (wake_id == 0 || cur_wand == wake_id);
+    if (answered || (int32_t)(now - wake_until) >= 0) {
       if (!link_ok && display_ok)
         set_wake_ui(WAKE_UI_FAILED);
       wake_until = 0;
@@ -2030,9 +2222,66 @@ void loop() {
       if (now - last_wake_send >= WAKE_SEND_EVERY_MS) {
         last_wake_send = now;
         static const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-        ctrl_packet_t c = {CTRL_MAGIC, CTRL_WAKE, (uint8_t)EXPECTED_WAND_ID};
+        ctrl_packet_t c = {CTRL_MAGIC, CTRL_WAKE, EXPECTED_WAND_ID ? (uint8_t)EXPECTED_WAND_ID : wake_id};
         esp_now_send(bcast, (const uint8_t *)&c, sizeof(c));
       }
+    }
+  }
+
+  // ── Wand NOT DETECTED: it went quiet without saying it was going to sleep
+  //    (flat battery, out of range...). Call every wand; whichever answers
+  //    first becomes the wand in use (the other is then sent to sleep).
+  {
+    static uint32_t boot_ms = 0;
+    if (!boot_ms) boot_ms = now ? now : 1;
+    static uint8_t  lost_wand = 0;
+    uint32_t silent = last_rx ? now - last_rx : now - boot_ms;
+    bool lost = espnow_ok && display_ok && !link_ok && !wand_asleep && !wake_until &&
+                !switch_to && !warm_layer && silent > WAND_LOST_MS;
+    if (lost) {
+      if (!lost_layer) build_lost_layer();
+      if (lv_obj_has_flag(lost_layer, LV_OBJ_FLAG_HIDDEN)) {
+        lost_wand = cur_wand;
+        search_until = now + SEARCH_BURST_MS;
+        search_next  = 0;
+        lv_obj_clear_flag(lost_layer, LV_OBJ_FLAG_HIDDEN);
+        restack();
+        Serial.printf("%s not detected: searching for a wand\n", wand_name(lost_wand));
+      }
+      if (search_now || (search_next && (int32_t)(now - search_next) >= 0)) {
+        search_now   = false;
+        search_until = now + SEARCH_BURST_MS;
+        search_next  = 0;
+      }
+      uint8_t other = (lost_wand == SPARE_WAND) ? MAIN_WAND : SPARE_WAND;
+      label_fmt(lbl_lost_title, LV_SYMBOL_WARNING "  %s NOT DETECTED", wand_up(lost_wand));
+      if (search_until) {
+        if ((int32_t)(now - search_until) < 0) {
+          static uint32_t last_call = 0;
+          if (now - last_call >= WAKE_SEND_EVERY_MS) {
+            last_call = now;
+            static const uint8_t bcast[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+            ctrl_packet_t c = {CTRL_MAGIC, CTRL_WAKE, (uint8_t)EXPECTED_WAND_ID};   // 0 = any wand
+            esp_now_send(bcast, (const uint8_t *)&c, sizeof(c));
+          }
+          label_fmt(lbl_lost_msg, "Searching for %s...\n\nThe display will switch to whichever wand answers.", wand_lc(other));
+          label_color(lbl_lost_msg, 0xE6E9EF);
+          lv_obj_add_state(btn_lost, LV_STATE_DISABLED);
+        } else {
+          search_until = 0;
+          search_next  = now + SEARCH_RETRY_MS;
+          Serial.println("No wand answered the search");
+        }
+      } else {
+        label_fmt(lbl_lost_msg, "No wand answered.\nCheck the wands are charged and in range.\nSearching again in %lu s.",
+                  (unsigned long)(((int32_t)(search_next - now) > 0 ? search_next - now : 0) / 1000));
+        label_color(lbl_lost_msg, 0xFFB0B0);
+        lv_obj_clear_state(btn_lost, LV_STATE_DISABLED);
+      }
+    } else if (lost_layer && !lv_obj_has_flag(lost_layer, LV_OBJ_FLAG_HIDDEN)) {
+      lv_obj_add_flag(lost_layer, LV_OBJ_FLAG_HIDDEN);
+      search_until = 0;
+      search_next  = 0;
     }
   }
 
@@ -2055,8 +2304,8 @@ void loop() {
     prev_missing = missing_now;
     if (first_packet) {
       first_packet = false;
-      Serial.printf("First packet from wand %u (MAC %02X:%02X:%02X:%02X:%02X:%02X)\n",
-                    pkt.wand_id, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+      Serial.printf("First packet from %s (MAC %02X:%02X:%02X:%02X:%02X:%02X)\n",
+                    wand_lc(pkt.wand_id), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     }
     // Another wand (the spare): use its calibration, and don't average its
     // readings with the last wand's
@@ -2065,12 +2314,22 @@ void loop() {
       cur_wand = pkt.wand_id;
       cur_wand_seen = true;
       xyz_count = 0;
+      portENTER_CRITICAL(&rx_lock);
+      rx_pref_wand = cur_wand;                   // the wand in use is the one a tap wakes
+      portEXIT_CRITICAL(&rx_lock);
+      if (prefs.getUChar("wand", 1) != cur_wand) prefs.putUChar("wand", cur_wand);
+      if (meas_state == MEAS_RUNNING) {          // its readings were the old wand's
+        meas_state = MEAS_IDLE;
+        meas_msg   = "Wand changed: press MEASURE again";
+        refresh_hold_button();
+        Serial.println("MEASURE cancelled: wand changed");
+      }
       if (!first || !wand_calibrated(cur_wand)) {
         static char wmsg[64];
         if (wand_calibrated(cur_wand))
-          snprintf(wmsg, sizeof(wmsg), "Now using wand %u", cur_wand);
+          snprintf(wmsg, sizeof(wmsg), "Now using %s", wand_lc(cur_wand));
         else
-          snprintf(wmsg, sizeof(wmsg), LV_SYMBOL_WARNING "  Wand %u is not calibrated yet", cur_wand);
+          snprintf(wmsg, sizeof(wmsg), LV_SYMBOL_WARNING "  %s is not calibrated yet", wand_name(cur_wand));
         show_toast(wmsg);
         Serial.println(wmsg);
       }
@@ -2156,21 +2415,21 @@ void loop() {
   if (link_ok) {
     uint8_t fit = status_fitted(live_status), okm = status_ok(live_status);
     if (status_valid(live_status) && okm != fit) {          // a sensor has dropped out
-      label_fmt(lbl_link, LV_SYMBOL_WARNING " SENSOR %s FAILED (%d/%d OK)   WAND %u",
+      label_fmt(lbl_link, LV_SYMBOL_WARNING " SENSOR %s FAILED (%d/%d OK)",
                 sensor_list(status_missing(live_status)), __builtin_popcount(okm),
-                __builtin_popcount(fit), pending.wand_id);
+                __builtin_popcount(fit));
       label_color(lbl_link, 0xFF4D4D);
     } else if (status_mismatch(live_status)) {             // a sensor disagrees
-      label_fmt(lbl_link, LV_SYMBOL_WARNING " SENSOR %s MISMATCH   WAND %u",
-                sensor_list(status_mismatch(live_status)), pending.wand_id);
+      label_fmt(lbl_link, LV_SYMBOL_WARNING " SENSOR %s MISMATCH",
+                sensor_list(status_mismatch(live_status)));
       label_color(lbl_link, 0xFF4D4D);
     } else {
       if (!wand_calibrated(pending.wand_id)) {                 // spare not calibrated yet
-        label_fmt(lbl_link, "WAND %u  NOT CALIBRATED   %d dBm", pending.wand_id, rssi);
+        label_fmt(lbl_link, "%s UNCALIBRATED", wand_up(pending.wand_id));
         label_color(lbl_link, 0xE08A00);
       } else {
-        label_fmt(lbl_link, "WAND %u   %d dBm   %d.%d/s",
-                  pending.wand_id, rssi, (int)pkt_rate, (int)(pkt_rate * 10) % 10);
+        label_fmt(lbl_link, "%s   %d dBm  %d.%d/s",
+                  wand_up(pending.wand_id), rssi, (int)pkt_rate, (int)(pkt_rate * 10) % 10);
         label_color(lbl_link, rssi > -75 ? 0x64FFDA : 0xC0A100);
       }
     }
